@@ -1,32 +1,117 @@
-# PdfX v0.7 — Zero-Upload NetWasm PDF Engine, Security Auditor & Agent CLI/MCP
+# PdfX — Zero-Reflection .NET / NetWasm PDF Engine, Security Auditor & Agent CLI/MCP
 
-[![Build, Test, qpdf-Verify & Deploy Pages](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml)
+[![Build, Test, Release & Deploy Pages](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-PdfX%20Studio%20(NetWasm)-2563EB)](https://nreddy123.github.io/pdfx-net/)
 
-A reflection-free, `Span<byte>`-based PDF 1.4–2.0 engine targeting **NuGet (`net10.0;net10.0-netwasm`)**, **npm (`@pdfx/wasm`)**, and a **NativeAOT CLI / MCP Server (`pdfx`)** from one C# codebase.
+A zero-reflection, NativeAOT- and NetWasm-compatible, `Span<byte>`-based PDF engine written in C# (.NET 10). From a single codebase, PdfX ships:
 
-**[Try PdfX Studio v0.7 Live on GitHub Pages (100% Zero-Upload NetWasm C# Worker)](https://nreddy123.github.io/pdfx-net/)**
+- **NuGet libraries** (`PdfX.Core`, `PdfX.Layout`) targeting `net10.0` and `net10.0-netwasm`
+- **npm WebAssembly package** (`@pdfx/wasm`) running inside a zero-upload browser Web Worker
+- **NativeAOT CLI & sandboxed MCP server** (`pdfx`) for scripts, CI pipelines, and AI agents
 
-## What's New in Phase 2 (v0.7.0-preview.1)
+**[Try PdfX Studio Live on GitHub Pages (100% Zero-Upload NetWasm C# Worker)](https://nreddy123.github.io/pdfx-net/)**
 
-* **Fake-Redaction Security Auditor (`PdfRedactor.AuditFakeRedactions`):** Scans page content streams for opaque black/dark rectangles painted over surviving text bytes and exposes the exact leaked strings before true excision.
-* **Byte-Preserving Incremental Saves (`PdfWriter.WriteIncrementalUpdate`):** Appends only dirty/added objects with a linked `/Prev` XRef section while leaving original PDF bytes byte-for-byte intact—with automatic fallback to a clean full rewrite if damaged XRef/object generation headers are detected.
-* **Lossless Merge & Extract (`PdfPageOperations`):** Auto-creates nested document bookmarks (`/Outlines`), rewires internal `/Link` destinations, preserves interactive AcroForm fields (auto-namespacing field collisions like `Doc2_FieldName`), merges OCG layers (`/OCProperties`), and carries over `/EmbeddedFiles` attachments.
-* **PDF Security Handler & Font-Embedding Audit (`PdfSecurityHandler`, `PdfFontAuditor`):** Inspects `/Encrypt` dictionaries and `/P` permissions, decrypts RC4-40/128, AES-128, and AES-256 PDFs (plus AES-128/RC4-128 encryption), and audits Standard 14 vs Embedded/Subset fonts across every page.
-* **Agent-Native CLI + `--compact` Sandboxed MCP Server (`src/PdfX.Cli`):** Single-binary NativeAOT CLI supporting `inspect`, `audit-redactions`, `redact`, `stamp`, `render`, `schema`, `--script <batch.json>`, and `--mcp --compact --root <dir>` (exposing 3 core tools + `tool_search`/`tool_call` to minimize LLM context tokens).
-* **CI `qpdf --check` Structural Verification:** GitHub Actions independently validates generated, incrementally saved, and redacted PDFs with `qpdf`.
-* **PdfX Studio v0.7 (`demo/`):** Adds a **Named Undo/Redo bar** (surviving downloads), a live **Fake-Redaction Leak Specimen**, visual **Security & Font Audit cards**, **Incremental Save** byte telemetry, and **Lossless Merge** controls.
+> **Scope Note:** PdfX is a structural PDF toolkit (inspection, manipulation, redaction, signing, PDF/A-2b, and declarative document composition). It is **not** a PDF-to-image pixel rasterizer; for browser or desktop page rendering, pair it with PDF.js, PDFium, or Skia.
 
-## Quick Start
+---
 
-### 1. Run PdfX Studio v0.7 Immediately (Zero Setup)
+## Installation
+
+### .NET (NuGet)
+```bash
+dotnet add package PdfX.Core --prerelease
+dotnet add package PdfX.Layout --prerelease
+```
+
+### JavaScript / TypeScript (npm)
+```bash
+npm install @pdfx/wasm
+```
+
+### NativeAOT CLI (`pdfx`)
+Download the prebuilt archive for your platform (`pdfx-win-x64.zip`, `pdfx-linux-x64.zip`, or `pdfx-osx-arm64.zip`) along with `SHA256SUMS` from [GitHub Releases](https://github.com/NReddy123/pdfx-net/releases), or build locally:
+
+```bash
+dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o artifacts/cli
+```
+
+---
+
+## Feature Status Matrix (`v0.8.0-preview.1`)
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| PDF Parser & Writer (`Span<byte>`) | Available | PDF 1.4–1.7 core objects, XRef tables/streams, xref recovery, parser resource limits |
+| Stream Filters | Available | `FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `RunLengthDecode` |
+| Byte-Preserving Incremental Save | Available | Appends dirty/new objects with `/Prev` XRef; auto-falls back to full rewrite if XRef is damaged |
+| Fake-Redaction Security Auditor | Available | Detects opaque dark rectangles painted over surviving text runs |
+| Content-Stream Text Redaction | Available | Regex excision with `ToUnicode`/CID decoding, CTM-aware text tracking, and metadata scrubbing (does not OCR scanned images) |
+| Merge, Extract & Stamping | Available | Preserves bookmarks (`/Outlines`), `/Link` targets, OCG layers, attachments, AcroForms (with field collision namespacing); watermarks & Bates stamps |
+| AcroForms | Available | List fields, fill text/choice/checkbox values, optional flattening |
+| Encryption & Decryption | Available | Decrypts RC4-40/128, AES-128, AES-256; encrypts AES-128 and RC4-128 (AES-256 writing planned for v0.9) |
+| Digital Signatures (CMS/PKCS#7) | Available | Prepare `/ByteRange`, local PFX signing, external signature embedding, and cryptographic verification |
+| PDF/A-2b Compliance | Available | `OutputIntent` with sRGB ICC profile, XMP metadata, built-in validator, and `veraPDF` CI checks |
+| Declarative Layout (`compose`) | Available | Fluent C# API and JSON `DocumentSpec` compiler with auto-paginating tables and repeating headers |
+| CLI & Sandboxed MCP Server | Available | Single-binary NativeAOT CLI, `--root` path sandbox, `--script` batch runner, `--mcp --compact` stdio server |
+| Zero-Upload NetWasm Worker | Available | Browser Web Worker (`@pdfx/wasm`) powering PdfX Studio |
+| Page Rasterization (PDF to PNG) | Non-goal | Use PDF.js, PDFium, or Skia for pixel rendering |
+
+---
+
+## CLI & MCP Quick Start
+
+```bash
+# Check version
+pdfx --version
+
+# Compile a declarative JSON DocumentSpec into a multi-page PDF
+pdfx compose spec.json out.pdf --root ./work
+
+# Inspect version, pages, security, fonts, bookmarks, layers, attachments, and AcroForms
+pdfx inspect out.pdf --root ./work
+
+# Audit for fake redactions (dark boxes covering surviving text)
+pdfx audit-redactions input.pdf --root ./work
+
+# Permanently excise matching text runs from content streams
+pdfx redact input.pdf redacted.pdf "\b\d{3}-\d{2}-\d{4}\b" --root ./work
+
+# Apply watermark / Bates stamp using a byte-preserving incremental save
+pdfx stamp out.pdf stamped.pdf --watermark CONFIDENTIAL --bates EX- --root ./work
+
+# Sign with a local PFX (password supplied via environment variable), embed external CMS, or verify
+pdfx sign out.pdf signed.pdf --pfx cert.pfx --password-env PFX_PASS --root ./work
+pdfx sign-embed prepared.pdf signature.p7s signed.pdf --root ./work
+pdfx verify-signatures signed.pdf --root ./work
+
+# Run as a sandboxed MCP stdio server (--compact exposes core tools + tool_search/tool_call)
+pdfx --mcp --compact --root ./work
+```
+
+> Note: The legacy `render` verb has been renamed to `compose` (it compiles a `DocumentSpec` JSON to PDF, not rasterization). `render` remains temporarily available as a deprecated alias with a warning on `stderr`.
+
+---
+
+## Run PdfX Studio Locally
+
+### 1. Serve the Static Demo
 ```bash
 python3 -m http.server 8080 --directory demo
 ```
-Open `http://localhost:8080` — it loads straight onto the **Fake-Redacted Leak Specimen** so you can see the covered-text auditor expose hidden SSNs/emails under black boxes, then click **Permanently Excise PII** to watch the leak count drop to 0.
+Open `http://localhost:8080` to test the Fake-Redaction Leak Specimen, Security & Font Audit, Incremental Save telemetry, and Lossless Merge directly in the browser.
 
-### 2. Build, Test, Pack & Switch Demo to NetWasm C# Worker
+### 2. Full Local Build (Tests + NuGet + NativeAOT CLI + NetWasm Worker)
 ```powershell
 ./scripts/build-all.ps1   # Windows
 ./scripts/build-all.sh    # macOS / Linux
 ```
+
+---
+
+## Documentation & Project Info
+
+- [Changelog](CHANGELOG.md) — release history and breaking/deprecated changes
+- [Roadmap](ROADMAP.md) — planned milestones toward `1.0.0` and explicit non-goals
+- [Security Policy](SECURITY.md) — vulnerability reporting and threat model (hostile PDFs, redaction boundaries, `--root` sandbox)
+- [Contributing Guide](CONTRIBUTING.md) — .NET 10 + NetWasm SDK setup, tests, `qpdf` verification, and coding standards
+- [License](LICENSE) — MIT

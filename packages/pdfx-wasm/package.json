@@ -1,6 +1,6 @@
 {
   "name": "@pdfx/wasm",
-  "version": "0.7.0-preview.1",
+  "version": "0.8.0-preview.1",
   "description": "Zero-upload, reflection-free NetWasm PDF engine with incremental saves, fake-redaction auditing, lossless merge, font/security inspection, AcroForms, and layout generation.",
   "type": "module",
   "main": "./dist/index.js",

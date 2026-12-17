@@ -1,24 +1,26 @@
-name: Build, Test, qpdf-Verify & Deploy Pages
+name: Build, Test, Release & Deploy Pages
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
     steps:
       - uses: actions/checkout@v4
 
@@ -35,10 +37,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run Full xUnit Test Suite (Phases 1 + 2)
+      - name: Run Full xUnit Test Suite
         run: dotnet test tests/PdfX.Tests/PdfX.Tests.csproj -c Release
 
-      - name: Build NativeAOT CLI & Run qpdf --check Smoke Verification
+      - name: Build CLI & Run qpdf --check Smoke Verification
         run: |
           dotnet build src/PdfX.Cli/PdfX.Cli.csproj -c Release
           mkdir -p artifacts/qpdf-smoke
@@ -51,7 +53,8 @@ jobs:
             ]
           }
           EOF
-          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- render spec.json generated.pdf --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- --version
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- compose spec.json generated.pdf --root artifacts/qpdf-smoke
           dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- stamp generated.pdf incremental.pdf --watermark VERIFIED --root artifacts/qpdf-smoke
           dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- redact generated.pdf redacted.pdf "\b\d{3}-\d{2}-\d{4}\b" --root artifacts/qpdf-smoke
           dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- audit-redactions redacted.pdf --root artifacts/qpdf-smoke
@@ -92,6 +95,10 @@ jobs:
     needs: build-and-verify
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -99,3 +106,163 @@ jobs:
       - name: Deploy PdfX Studio to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  release-nuget:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Pack NuGet Packages with Tag Version
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          dotnet pack src/PdfX.Core/PdfX.Core.csproj -c Release -p:Version="${VERSION}" -p:PackageVersion="${VERSION}" -o artifacts/nuget
+          dotnet pack src/PdfX.Layout/PdfX.Layout.csproj -c Release -p:Version="${VERSION}" -p:PackageVersion="${VERSION}" -o artifacts/nuget
+
+      - name: Push NuGet Packages
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/nuget/*.nupkg" \
+            --api-key "${NUGET_API_KEY}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+  release-npm:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Build NetWasm Worker for npm Package
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          dotnet publish src/PdfX.Wasm/PdfX.Wasm.csproj -c Release -p:Version="${VERSION}" -o artifacts/wasm
+          mkdir -p packages/pdfx-wasm/wasm
+          cp -r artifacts/wasm/* packages/pdfx-wasm/wasm/
+
+      - name: Build & Publish @pdfx/wasm with Provenance
+        working-directory: packages/pdfx-wasm
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          npm version "${VERSION}" --no-git-tag-version --allow-same-version
+          npm install
+          npm run build
+          npm publish --access public --provenance
+
+  release-cli-matrix:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            bin: pdfx.exe
+          - rid: linux-x64
+            os: ubuntu-latest
+            bin: pdfx
+          - rid: osx-arm64
+            os: macos-latest
+            bin: pdfx
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NativeAOT Prerequisites (Linux)
+        if: matrix.rid == 'linux-x64'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev zip
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish NativeAOT CLI (${{ matrix.rid }})
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -r "${{ matrix.rid }}" -p:PublishAot=true -p:Version="${VERSION}" -o "publish/${{ matrix.rid }}"
+          "./publish/${{ matrix.rid }}/${{ matrix.bin }}" --version
+
+      - name: Archive CLI Binary (Unix)
+        if: matrix.rid != 'win-x64'
+        shell: bash
+        run: |
+          mkdir -p dist
+          zip -j "dist/pdfx-${{ matrix.rid }}.zip" "publish/${{ matrix.rid }}/${{ matrix.bin }}"
+
+      - name: Archive CLI Binary (Windows)
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "publish/${{ matrix.rid }}/${{ matrix.bin }}" -DestinationPath "dist/pdfx-${{ matrix.rid }}.zip" -Force
+
+      - name: Upload CLI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.rid }}
+          path: dist/pdfx-${{ matrix.rid }}.zip
+
+  github-release:
+    needs: [ release-cli-matrix, release-nuget, release-npm ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download CLI Archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum pdfx-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/pdfx-*.zip
+            release-assets/SHA256SUMS

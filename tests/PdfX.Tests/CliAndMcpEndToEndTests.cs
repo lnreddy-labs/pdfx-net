@@ -220,4 +220,83 @@ public sealed class CliAndMcpEndToEndTests : IDisposable
             Console.SetOut(origOut);
         }
     }
+
+    [Fact]
+    public void Cli_VersionHelpComposeAndDeprecatedRenderAlias_WorkAsExpected()
+    {
+        string specJson = """
+        {
+          "title": "CLI Compose Specimen",
+          "blocks": [
+            { "type": "heading", "text": "Compose Check" },
+            { "type": "paragraph", "text": "Hello from compose." }
+          ]
+        }
+        """;
+        File.WriteAllText(Path.Combine(_tempRoot, "spec.json"), specJson, Encoding.UTF8);
+
+        var origOut = Console.Out;
+        var origErr = Console.Error;
+        try
+        {
+            // --version
+            using (var swOut = new StringWriter())
+            using (var swErr = new StringWriter())
+            {
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
+                int code = Program.Main(["--version"]);
+                Assert.Equal(0, code);
+                Assert.Equal("0.8.0-preview.1", swOut.ToString().Trim());
+            }
+
+            // --help lists compose and signing verbs, hides deprecated render alias
+            using (var swOut = new StringWriter())
+            using (var swErr = new StringWriter())
+            {
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
+                int code = Program.Main(["--help"]);
+                Assert.Equal(0, code);
+                string help = swOut.ToString();
+                Assert.Contains("0.8.0-preview.1", help);
+                Assert.Contains("pdfx compose ", help);
+                Assert.Contains("pdfx sign ", help);
+                Assert.Contains("pdfx sign-embed ", help);
+                Assert.Contains("pdfx verify-signatures ", help);
+                Assert.Contains("pdfx --version", help);
+                Assert.DoesNotContain("pdfx render ", help);
+            }
+
+            // compose verb
+            using (var swOut = new StringWriter())
+            using (var swErr = new StringWriter())
+            {
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
+                int code = Program.Main(["compose", "spec.json", "composed.pdf", "--root", _tempRoot]);
+                Assert.Equal(0, code);
+                Assert.Equal(string.Empty, swErr.ToString());
+                Assert.True(File.Exists(Path.Combine(_tempRoot, "composed.pdf")));
+            }
+
+            // deprecated render alias emits stderr warning and still succeeds
+            using (var swOut = new StringWriter())
+            using (var swErr = new StringWriter())
+            {
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
+                int code = Program.Main(["render", "spec.json", "rendered.pdf", "--root", _tempRoot]);
+                Assert.Equal(0, code);
+                Assert.Contains("deprecated", swErr.ToString(), StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("compose", swErr.ToString(), StringComparison.OrdinalIgnoreCase);
+                Assert.True(File.Exists(Path.Combine(_tempRoot, "rendered.pdf")));
+            }
+        }
+        finally
+        {
+            Console.SetOut(origOut);
+            Console.SetError(origErr);
+        }
+    }
 }
