@@ -1,0 +1,10 @@
+<Project Sdk="NetWasm.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net10.0-netwasm</TargetFrameworks>
+    <PackageId>PdfX.Layout</PackageId>
+    <Description>Reflection-free declarative layout-to-PDF engine (Fluent C# API + JSON DSL) with auto-paginating tables and repeating headers.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PdfX.Core/PdfX.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+bin/
+obj/
+publish/
+artifacts/
+node_modules/
+dist/
+*.user
+*.suo
+.vs/
+demo/wasm/
+packages/pdfx-wasm/wasm/
+

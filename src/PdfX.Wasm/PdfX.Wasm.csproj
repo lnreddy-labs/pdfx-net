@@ -1,0 +1,14 @@
+<Project Sdk="NetWasm.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-netwasm</TargetFramework>
+    <OutputType>JsModule</OutputType>
+    <NetWasmJavaScriptHosts>worker</NetWasmJavaScriptHosts>
+    <!-- Switch to Compact for smallest bundle size, or NetWasmGen for multi-MB PDF workloads -->
+    <NetWasmGarbageCollector>NetWasmGen</NetWasmGarbageCollector>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PdfX.Core/PdfX.Core.csproj" />
+    <ProjectReference Include="../PdfX.Layout/PdfX.Layout.csproj" />
+  </ItemGroup>
+</Project>

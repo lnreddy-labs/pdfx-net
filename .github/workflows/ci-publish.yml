@@ -1,0 +1,67 @@
+name: Build, Test, qpdf-Verify & Publish (NuGet + npm + NativeAOT CLI)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install qpdf for Independent Structural PDF Verification
+        run: sudo apt-get update && sudo apt-get install -y qpdf
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Full xUnit Test Suite (Phases 1 + 2)
+        run: dotnet test tests/PdfX.Tests/PdfX.Tests.csproj -c Release
+
+      - name: Build NativeAOT CLI & Run qpdf --check Smoke Verification
+        run: |
+          dotnet build src/PdfX.Cli/PdfX.Cli.csproj -c Release
+          mkdir -p artifacts/qpdf-smoke
+          cat << 'EOF' > artifacts/qpdf-smoke/spec.json
+          {
+            "title": "CI qpdf Verification Specimen",
+            "blocks": [
+              { "type": "heading", "text": "PdfX CI Verification" },
+              { "type": "paragraph", "text": "Taxpayer SSN: 123-45-6789" }
+            ]
+          }
+          EOF
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- render artifacts/qpdf-smoke/spec.json artifacts/qpdf-smoke/generated.pdf --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- stamp artifacts/qpdf-smoke/generated.pdf artifacts/qpdf-smoke/incremental.pdf --watermark VERIFIED --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- redact artifacts/qpdf-smoke/generated.pdf artifacts/qpdf-smoke/redacted.pdf "\b\d{3}-\d{2}-\d{4}\b" --root artifacts/qpdf-smoke
+          qpdf --check artifacts/qpdf-smoke/generated.pdf
+          qpdf --check artifacts/qpdf-smoke/incremental.pdf
+          qpdf --check artifacts/qpdf-smoke/redacted.pdf
+
+      - name: Pack NuGet Libraries
+        run: |
+          dotnet pack src/PdfX.Core/PdfX.Core.csproj -c Release -o artifacts/nuget
+          dotnet pack src/PdfX.Layout/PdfX.Layout.csproj -c Release -o artifacts/nuget
+
+      - name: Publish NetWasm Browser Web Worker
+        run: |
+          dotnet publish src/PdfX.Wasm/PdfX.Wasm.csproj -c Release -o artifacts/wasm
+          mkdir -p packages/pdfx-wasm/wasm demo/wasm
+          cp -r artifacts/wasm/* packages/pdfx-wasm/wasm/
+          cp -r artifacts/wasm/* demo/wasm/
+
+      - name: Build npm TypeScript Package
+        working-directory: packages/pdfx-wasm
+        run: |
+          npm install
+          npm run build

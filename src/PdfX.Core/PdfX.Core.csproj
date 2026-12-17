@@ -1,0 +1,9 @@
+<Project Sdk="NetWasm.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net10.0-netwasm</TargetFrameworks>
+    <PackageId>PdfX.Core</PackageId>
+    <Description>Zero-reflection, Span-based PDF 1.4-2.0 parser, manipulator, AcroForm processor, and true content-stream redactor for .NET and NetWasm.</Description>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+</Project>

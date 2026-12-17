@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PdfX.Core/PdfX.Core.csproj" />
+    <Project Path="src/PdfX.Layout/PdfX.Layout.csproj" />
+    <Project Path="src/PdfX.Wasm/PdfX.Wasm.csproj" />
+    <Project Path="src/PdfX.Cli/PdfX.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PdfX.Tests/PdfX.Tests.csproj" />
+  </Folder>
+</Solution>
