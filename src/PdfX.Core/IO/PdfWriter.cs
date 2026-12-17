@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using PdfX.Core.Syntax;
 
@@ -22,6 +23,23 @@ public sealed class PdfSaveOptions
     /// Automatically falls back to a full rewrite if damaged XRef/object generation headers were detected.
     /// </summary>
     public bool AutoFallbackOnDamagedXRef { get; set; } = true;
+
+    /// <summary>
+    /// Writes the PDF 4-byte high-bit binary comment (<c>%&#xE2;&#xE3;&#xCF;&#xD3;</c>) immediately after the <c>%PDF-x.y</c> header.
+    /// Required by ISO 19005-2 (PDF/A-2b) when the file contains binary data.
+    /// </summary>
+    public bool WriteBinaryHeaderComment { get; set; } = true;
+
+    /// <summary>
+    /// When true, ensures the trailer contains a valid 2-element <c>/ID</c> array of identical-length hex strings
+    /// if one is not already present on the document trailer.
+    /// </summary>
+    public bool EnsureFileId { get; set; } = false;
+
+    /// <summary>
+    /// Optional explicit file identifier bytes (written as both elements of trailer <c>/ID</c> when provided).
+    /// </summary>
+    public byte[]? FileId { get; set; }
 }
 
 /// <summary>
@@ -50,7 +68,8 @@ public sealed class PdfWriter
         int maxId = sortedIds.Count > 0 ? sortedIds[^1] : 0;
 
         WriteAscii($"%PDF-{options.Version}\n");
-        WriteBytes(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
+        if (options.WriteBinaryHeaderComment)
+            WriteBytes(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
 
         var offsets = new Dictionary<int, long>(sortedIds.Count);
         foreach (int id in sortedIds)
@@ -79,6 +98,20 @@ public sealed class PdfWriter
         cleanTrailer.SetInt("Size", maxId + 1);
         cleanTrailer.Remove("Prev");
         cleanTrailer.Remove("XRefStm");
+
+        if (options.FileId is { Length: > 0 })
+        {
+            cleanTrailer["ID"] = new PdfArray(
+                new PdfString(options.FileId.ToArray(), isHex: true),
+                new PdfString(options.FileId.ToArray(), isHex: true));
+        }
+        else if (options.EnsureFileId && !HasValidFileId(cleanTrailer))
+        {
+            byte[] idBytes = ComputeDeterministicFileId(options.Version, maxId, xrefOffset, sortedIds.Count);
+            cleanTrailer["ID"] = new PdfArray(
+                new PdfString(idBytes, isHex: true),
+                new PdfString(idBytes.ToArray(), isHex: true));
+        }
 
         WriteAscii("trailer\n");
         WriteObject(cleanTrailer);
@@ -269,6 +302,20 @@ public sealed class PdfWriter
         bytes.CopyTo(span);
         _output.Advance(bytes.Length);
         _bytesWritten += bytes.Length;
+    }
+
+    private static bool HasValidFileId(PdfDictionary trailer) =>
+        trailer["ID"] is PdfArray arr &&
+        arr.Count == 2 &&
+        arr[0] is PdfString s0 &&
+        arr[1] is PdfString s1 &&
+        s0.Bytes.Length > 0 &&
+        s0.Bytes.Length == s1.Bytes.Length;
+
+    private static byte[] ComputeDeterministicFileId(string version, int maxId, long xrefOffset, int liveCount)
+    {
+        string seed = $"PdfX|{version}|{maxId}|{xrefOffset}|{liveCount}";
+        return SHA256.HashData(Encoding.ASCII.GetBytes(seed))[..16];
     }
 
     private static HashSet<int> CollectReachable(IReadOnlyDictionary<int, PdfObject> objects, PdfDictionary trailer)
