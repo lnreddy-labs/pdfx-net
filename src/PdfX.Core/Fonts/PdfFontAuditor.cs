@@ -1,5 +1,6 @@
 using PdfX.Core.Document;
 using PdfX.Core.Syntax;
+using PdfX.Core.Text;
 
 namespace PdfX.Core.Fonts;
 
@@ -21,14 +22,6 @@ public sealed class FontAuditEntry
 /// </summary>
 public static class PdfFontAuditor
 {
-    private static readonly HashSet<string> Standard14 = new(StringComparer.Ordinal)
-    {
-        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
-        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
-        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
-        "Symbol", "ZapfDingbats"
-    };
-
     public static List<FontAuditEntry> AuditFonts(PdfDocument doc)
     {
         var map = new Dictionary<string, FontAuditEntry>(StringComparer.Ordinal);
@@ -37,7 +30,7 @@ public static class PdfFontAuditor
         for (int p = 0; p < pageRefs.Count; p++)
         {
             var pageDict = doc.Resolve(pageRefs[p]) as PdfDictionary;
-            var resources = doc.Resolve(pageDict?["Resources"]) as PdfDictionary;
+            var resources = PdfTextInterpreter.ResolvePageResources(doc, pageDict);
             var fonts = doc.Resolve(resources?["Font"]) as PdfDictionary;
             if (fonts is null) continue;
 
@@ -50,13 +43,14 @@ public static class PdfFontAuditor
 
                 if (!map.TryGetValue(key, out var entry))
                 {
-                    bool isStd14 = Standard14.Contains(baseFont);
+                    bool isStd14 = Standard14Widths.IsStandard14(baseFont);
                     bool isSubset = IsSubsetPrefix(baseFont);
                     bool isEmbedded = HasEmbeddedFontFile(doc, fd);
-                    string enc = fd["Encoding"] switch
+                    string enc = doc.Resolve(fd["Encoding"]) switch
                     {
                         PdfName n => n.Value,
                         PdfDictionary => "CustomDict",
+                        PdfStream => "CustomCMap",
                         _ => "BuiltIn"
                     };
 
