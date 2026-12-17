@@ -90,6 +90,12 @@ public ref struct PdfLexer
             case (byte)'(':
                 return ReadLiteralString();
 
+            case (byte)')':
+            case (byte)'{':
+            case (byte)'}':
+                _pos++;
+                return new PdfToken(PdfTokenKind.Keyword, start, 1);
+
             default:
                 if (b == (byte)'+' || b == (byte)'-' || b == (byte)'.' || (b >= (byte)'0' && b <= (byte)'9'))
                     return ReadNumber();
@@ -179,6 +185,8 @@ public ref struct PdfLexer
     {
         int start = _pos;
         while (_pos < _data.Length && !IsWhitespace(_data[_pos]) && !IsDelimiter(_data[_pos]))
+            _pos++;
+        if (_pos == start && _pos < _data.Length)
             _pos++;
         return new PdfToken(PdfTokenKind.Keyword, start, _pos - start);
     }

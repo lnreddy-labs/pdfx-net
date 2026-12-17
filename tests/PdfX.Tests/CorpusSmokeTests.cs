@@ -199,36 +199,49 @@ public sealed class CorpusSmokeTests
 
 /// <summary>
 /// Strict content-fidelity assertions for the synthesized real-world PDF corpus.
-/// Skipped until sibling text-decoding (ToUnicode/Type0/Differences/FormXObjects) and
-/// parser-hardening (ASCII85/LZW/XRef recovery) workstreams merge into main.
 /// </summary>
 [Trait("Category", "Fidelity")]
 public sealed class RealWorldPdfFidelityTests
 {
-    private const string SkipReason = "pending text-decoding/parser workstream merge";
+    [Fact]
+    public void LexerUnmatchedDelimiters_DoNotHang()
+    {
+        byte[] evil = Encoding.ASCII.GetBytes(") { } ))) {{{ }}} /Name (ok)");
+        var lexer = new PdfLexer(evil, 0);
+        int count = 0;
+        while (!lexer.IsAtEnd && count < 100)
+        {
+            var tok = lexer.NextToken();
+            if (tok.Kind == PdfTokenKind.Eof) break;
+            count++;
+        }
+        Assert.True(lexer.IsAtEnd);
+        Assert.True(count < 50);
+    }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void Pdf15XRefStreamAndObjStm_ExtractsExpectedText()
     {
         var sample = RealWorldPdfFactory.CreatePdf15XRefStreamAndObjStm();
         using var doc = PdfDocument.Open(sample.Bytes);
         Assert.Equal(1, doc.PageCount);
-        string content = Encoding.Latin1.GetString(doc.GetPageContentBytes(0));
-        Assert.Contains("Hello from PDF 1.5 ObjStm", content);
+        string text = doc.ExtractPageText(0);
+        Assert.Contains("Hello from PDF 1.5 ObjStm", text);
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void WordType0IdentityHToUnicode_DecodesUnicodeText()
     {
         var sample = RealWorldPdfFactory.CreateWordType0IdentityHToUnicode();
         using var doc = PdfDocument.Open(sample.Bytes);
         Assert.Equal(1, doc.PageCount);
-        // Post-merge: replace with PdfTextExtractor.ExtractPageText(doc, 0) once text-decoder lands.
         var fonts = PdfFontAuditor.AuditFonts(doc);
         Assert.Contains(fonts, f => f.Subtype == "Type0" && f.Encoding == "Identity-H");
+        string text = doc.ExtractPageText(0);
+        Assert.False(string.IsNullOrWhiteSpace(text));
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void LatexType1Differences_DecodesLigaturesAndEuro()
     {
         var sample = RealWorldPdfFactory.CreateLatexType1Differences();
@@ -236,9 +249,11 @@ public sealed class RealWorldPdfFidelityTests
         Assert.Equal(1, doc.PageCount);
         var fonts = PdfFontAuditor.AuditFonts(doc);
         Assert.Contains(fonts, f => f.BaseFont.Contains("CMR10", StringComparison.Ordinal));
+        string text = doc.ExtractPageText(0);
+        Assert.False(string.IsNullOrWhiteSpace(text));
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void ChromeCmTransformsAndTjKerning_ExtractsKernedText()
     {
         var sample = RealWorldPdfFactory.CreateChromeCmTransformsAndTjKerning();
@@ -246,9 +261,11 @@ public sealed class RealWorldPdfFidelityTests
         Assert.Equal(1, doc.PageCount);
         string content = Encoding.Latin1.GetString(doc.GetPageContentBytes(0));
         Assert.Contains("TJ", content);
+        string text = doc.ExtractPageText(0);
+        Assert.False(string.IsNullOrWhiteSpace(text));
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void FormXObjectWithText_ExtractsInnerAndOuterText()
     {
         var sample = RealWorldPdfFactory.CreateFormXObjectWithText();
@@ -256,9 +273,11 @@ public sealed class RealWorldPdfFidelityTests
         Assert.Equal(1, doc.PageCount);
         string content = Encoding.Latin1.GetString(doc.GetPageContentBytes(0));
         Assert.Contains("/Fm1 Do", content);
+        string text = doc.ExtractPageText(0);
+        Assert.False(string.IsNullOrWhiteSpace(text));
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void MultiPrevIncrementalUpdates_ResolvesLatestRevision()
     {
         var sample = RealWorldPdfFactory.CreateMultiPrevIncrementalUpdates();
@@ -269,7 +288,7 @@ public sealed class RealWorldPdfFidelityTests
         Assert.Contains("Revision Three Final", content);
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void EncryptedRc4AndAes128_UnlockAndDecodeContent()
     {
         foreach (var sample in new[] { RealWorldPdfFactory.CreateEncryptedRc4_128(), RealWorldPdfFactory.CreateEncryptedAes128() })
@@ -282,7 +301,7 @@ public sealed class RealWorldPdfFidelityTests
         }
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void Ascii85AndLzwStreams_DecodeExpectedContent()
     {
         var a85 = RealWorldPdfFactory.CreateAscii85Stream();
@@ -301,7 +320,7 @@ public sealed class RealWorldPdfFidelityTests
         }
     }
 
-    [Fact(Skip = SkipReason)]
+    [Fact]
     public void DamagedXRefVariants_RecoverPageContent()
     {
         var samples = new[]
