@@ -1,0 +1,88 @@
+name: Real-World Corpus Smoke & Nightly Mutation Fuzz
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  corpus-smoke:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PdfX
+        uses: actions/checkout@v4
+
+      - name: Sparse-checkout pinned pdf.js test/pdfs corpus
+        uses: actions/checkout@v4
+        with:
+          repository: mozilla/pdf.js
+          ref: v4.10.38
+          path: corpus/pdfjs
+          sparse-checkout: test/pdfs
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Run CorpusSmokeTests against synthetic + pdf.js corpus
+        env:
+          PDFX_CORPUS_DIR: ${{ github.workspace }}/corpus/pdfjs/test/pdfs
+        run: |
+          dotnet test tests/PdfX.Tests/PdfX.Tests.csproj -c Release \
+            --filter "FullyQualifiedName~CorpusSmokeTests" \
+            --logger "console;verbosity=normal"
+
+  nightly-mutation-fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout PdfX
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build PdfX.Fuzz & Emit Seeds
+        run: |
+          dotnet build tests/PdfX.Fuzz/PdfX.Fuzz.csproj -c Release
+          dotnet run --no-build --project tests/PdfX.Fuzz/PdfX.Fuzz.csproj -c Release -- \
+            --emit-seeds tests/PdfX.Fuzz/seeds
+
+      - name: Run In-Process Mutation Fuzzer (~10 min)
+        id: fuzz
+        continue-on-error: true
+        run: |
+          mkdir -p artifacts/fuzz-crashes
+          dotnet run --no-build --project tests/PdfX.Fuzz/PdfX.Fuzz.csproj -c Release -- \
+            --mutate --target all --duration 600 \
+            --seeds tests/PdfX.Fuzz/seeds \
+            --crashes artifacts/fuzz-crashes
+
+      - name: Upload Fuzz Crash Reproducers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfx-fuzz-crashes-${{ github.run_id }}
+          path: artifacts/fuzz-crashes
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Fail job if unexpected crashes were discovered
+        if: steps.fuzz.outcome == 'failure'
+        run: |
+          echo "Unexpected crash classes were discovered during nightly fuzzing. Inspect the uploaded artifact."
+          exit 1

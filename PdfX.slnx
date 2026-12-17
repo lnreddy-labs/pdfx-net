@@ -7,5 +7,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/PdfX.Tests/PdfX.Tests.csproj" />
+    <Project Path="tests/PdfX.Fuzz/PdfX.Fuzz.csproj" />
   </Folder>
 </Solution>
