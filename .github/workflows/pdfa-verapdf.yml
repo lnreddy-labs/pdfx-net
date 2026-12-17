@@ -1,0 +1,67 @@
+name: PDF/A-2b veraPDF Compliance Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verapdf-2b:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Setup Java 17 (for veraPDF CLI)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build & Generate PDF/A-2b Sample
+        env:
+          PDFX_EXPORT_PDFA_SAMPLE: artifacts/pdfa/sample-pdfa2b.pdf
+        run: |
+          mkdir -p artifacts/pdfa
+          dotnet test tests/PdfX.Tests/PdfX.Tests.csproj -c Release --filter "FullyQualifiedName~PdfA2bTests"
+          test -s artifacts/pdfa/sample-pdfa2b.pdf
+
+      - name: Download & Install veraPDF CLI
+        run: |
+          mkdir -p /tmp/verapdf-dl
+          curl -fSL https://software.verapdf.org/rel/verapdf-installer.zip -o /tmp/verapdf-dl/verapdf-installer.zip
+          unzip -q /tmp/verapdf-dl/verapdf-installer.zip -d /tmp/verapdf-dl
+          INSTALL_DIR=$(find /tmp/verapdf-dl -maxdepth 1 -type d -name 'verapdf-greenfield-*' | head -n 1)
+          cat << EOF > /tmp/verapdf-dl/auto-install.xml
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+            <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+            <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+              <installpath>/tmp/verapdf</installpath>
+            </com.izforge.izpack.panels.target.TargetPanel>
+            <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+              <pack index="0" name="veraPDF GUI" selected="false"/>
+              <pack index="1" name="veraPDF Batch CLI" selected="true"/>
+              <pack index="2" name="veraPDF Corpus and Validation" selected="false"/>
+              <pack index="3" name="veraPDF Documentation" selected="false"/>
+              <pack index="4" name="veraPDF Sample Plugins" selected="false"/>
+            </com.izforge.izpack.panels.packs.PacksPanel>
+            <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+            <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+          "$INSTALL_DIR/verapdf-install" /tmp/verapdf-dl/auto-install.xml
+          /tmp/verapdf/verapdf --version
+
+      - name: Validate Sample with veraPDF (Profile 2b)
+        run: |
+          /tmp/verapdf/verapdf --flavour 2b --format text artifacts/pdfa/sample-pdfa2b.pdf
