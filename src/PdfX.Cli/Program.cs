@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -10,6 +11,12 @@ public static class Program
         if (args.Length == 0 || args.Contains("--help") || args.Contains("-h"))
         {
             PrintUsage();
+            return 0;
+        }
+
+        if (args.Contains("--version"))
+        {
+            Console.WriteLine(GetVersion());
             return 0;
         }
 
@@ -81,6 +88,9 @@ public static class Program
                     return 0;
                 }
                 case "render":
+                    Console.Error.WriteLine("Warning: 'render' is deprecated and will be removed in a future release; use 'compose' instead.");
+                    goto case "compose";
+                case "compose":
                     Console.WriteLine(dispatcher.Execute("pdf_render_layout", new JsonObject
                     {
                         ["specFile"] = RequireArg(args, 1),
@@ -97,6 +107,30 @@ public static class Program
                         ["incremental"] = !args.Contains("--full-rewrite")
                     }));
                     return 0;
+                case "sign":
+                    Console.WriteLine(dispatcher.Execute("pdf_sign", new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1),
+                        ["pfx"] = RequireFlag(args, "--pfx"),
+                        ["passwordEnv"] = GetFlagValue(args, "--password-env"),
+                        ["field"] = GetFlagValue(args, "--field"),
+                        ["output"] = RequireArg(args, 2)
+                    }));
+                    return 0;
+                case "sign-embed":
+                    Console.WriteLine(dispatcher.Execute("pdf_sign_embed", new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1),
+                        ["signature"] = RequireArg(args, 2),
+                        ["output"] = RequireArg(args, 3)
+                    }));
+                    return 0;
+                case "verify-signatures":
+                    Console.WriteLine(dispatcher.Execute("pdf_verify_signatures", new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1)
+                    }));
+                    return 0;
                 default:
                     Console.Error.WriteLine($"Unknown command '{cmd}'. Run `pdfx --help`.");
                     return 1;
@@ -109,8 +143,23 @@ public static class Program
         }
     }
 
+    private static string GetVersion()
+    {
+        string? infoVersion = typeof(Program).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+        if (string.IsNullOrWhiteSpace(infoVersion))
+            return "0.8.0-preview.1";
+
+        int plusIdx = infoVersion.IndexOf('+');
+        return plusIdx >= 0 ? infoVersion[..plusIdx] : infoVersion;
+    }
+
     private static string RequireArg(string[] args, int index) =>
         index < args.Length ? args[index] : throw new ArgumentException($"Missing positional argument #{index}.");
+
+    private static string RequireFlag(string[] args, string flag) =>
+        GetFlagValue(args, flag) ?? throw new ArgumentException($"Missing required option '{flag}'.");
 
     private static string? GetFlagValue(string[] args, string flag)
     {
@@ -121,18 +170,22 @@ public static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("""
-        PdfX CLI 0.7.0 — Zero-Reflection NativeAOT PDF Toolkit & Sandboxed MCP Server
+        Console.WriteLine($"""
+        PdfX CLI {GetVersion()} — Zero-Reflection NativeAOT PDF Toolkit & Sandboxed MCP Server
 
         Commands:
           pdfx inspect <file.pdf> [--root <dir>]
           pdfx audit-redactions <file.pdf> [--root <dir>]
           pdfx redact <in.pdf> <out.pdf> <regex1> [regex2...] [--root <dir>]
-          pdfx stamp <in.pdf> <out.pdf> [--watermark TEXT] [--bates PREFIX] [--full-rewrite]
-          pdfx render <spec.json> <out.pdf>
+          pdfx stamp <in.pdf> <out.pdf> [--watermark TEXT] [--bates PREFIX] [--full-rewrite] [--root <dir>]
+          pdfx compose <spec.json> <out.pdf> [--root <dir>]
+          pdfx sign <in.pdf> <out.pdf> --pfx <cert.pfx> [--password-env VAR] [--field NAME] [--root <dir>]
+          pdfx sign-embed <in.pdf> <signature.p7s> <out.pdf> [--root <dir>]
+          pdfx verify-signatures <file.pdf> [--root <dir>]
           pdfx schema
           pdfx --script <batch.json> [--root <dir>]
           pdfx --mcp [--compact] --root <dir>
+          pdfx --version
         """);
     }
 }
