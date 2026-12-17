@@ -95,17 +95,19 @@ function updateUndoButtons() {
   const redoBtn = $("btnRedo");
   undoBtn.disabled = historyIndex <= 0;
   redoBtn.disabled = historyIndex >= historyStack.length - 1;
-  undoBtn.textContent = historyIndex > 0 ? `↶ Undo: ${historyStack[historyIndex].label}` : "↶ Undo";
-  redoBtn.textContent = historyIndex < historyStack.length - 1 ? `↷ Redo: ${historyStack[historyIndex + 1].label}` : "↷ Redo";
+  undoBtn.textContent = "↶ Undo";
+  redoBtn.textContent = "↷ Redo";
+  undoBtn.title = historyIndex > 0 ? `Undo: ${historyStack[historyIndex].label}` : "Nothing to undo";
+  redoBtn.title = historyIndex < historyStack.length - 1 ? `Redo: ${historyStack[historyIndex + 1].label}` : "Nothing to redo";
 }
 
 function renderActivePdf(bytes, fileName) {
   activePdfBytes = bytes;
   activeFileName = fileName;
   $("activeFileName").textContent = fileName;
-  $("activeFileMeta").textContent = `${(bytes.length / 1024).toFixed(1)} KB • Ready locally`;
+  $("activeFileMeta").textContent = `${(bytes.length / 1024).toFixed(1)} KB`;
   $("btnDownloadActive").disabled = false;
-  $("latencyPill").textContent = `Last Op: ${bridge.lastElapsedMs} ms`;
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
 
   if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
   const blob = new Blob([bytes], { type: "application/pdf" });
@@ -154,7 +156,7 @@ function switchTab(tabId) {
 async function runFakeRedactionAudit() {
   if (!activePdfBytes) return;
   const audit = await bridge.auditFakeRedactions(activePdfBytes);
-  $("latencyPill").textContent = `Last Op: ${bridge.lastElapsedMs} ms`;
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
   const box = $("auditReportBox");
   box.classList.remove("hidden", "alert-danger", "alert-ok");
 
@@ -175,7 +177,7 @@ async function runFakeRedactionAudit() {
 async function runInspect() {
   if (!activePdfBytes) return;
   const info = await bridge.inspect(activePdfBytes);
-  $("latencyPill").textContent = `Last Op: ${bridge.lastElapsedMs} ms`;
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
   $("inspectOutput").textContent = JSON.stringify(info, null, 2);
 
   const sec = info.security || {};
@@ -228,8 +230,8 @@ async function boot() {
   await bridge.init();
   const pill = $("enginePill");
   pill.textContent = bridge.mode === "netwasm"
-    ? "Engine: NetWasm C# Worker"
-    : "Engine: Local JS Worker Preview";
+    ? "NetWasm engine"
+    : "JS preview engine";
   pill.title = bridge.engineLabel;
 
   $("layoutJsonEditor").value = JSON.stringify(TEMPLATES.invoice, null, 2);

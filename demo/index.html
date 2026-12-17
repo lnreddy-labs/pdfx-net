@@ -3,250 +3,256 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PdfX Studio v0.7 — Zero-Upload NetWasm PDF Engine &amp; Security Auditor</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232563EB'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='800' font-size='28' fill='white'%3EPX%3C/text%3E%3C/svg%3E" />
+  <meta name="color-scheme" content="light dark" />
+  <title>PdfX Studio — Private, in-browser PDF tools</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='26' fill='white'%3EPX%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo-mark">PX</div>
-      <div>
-        <h1>PdfX Studio <span class="ver-tag">v0.7</span></h1>
-        <p class="subtitle">Zero-Upload NetWasm Engine • Fake-Redaction Auditor • Incremental Save • Lossless Merge</p>
-      </div>
+      <span class="logo-mark" aria-hidden="true">PX</span>
+      <span class="wordmark">PdfX Studio</span>
+      <span class="ver-tag">0.7</span>
     </div>
-    <div class="telemetry">
-      <div class="undo-group">
-        <button class="btn-tiny" id="btnUndo" disabled title="Undo last document edit">↶ Undo</button>
-        <button class="btn-tiny" id="btnRedo" disabled title="Redo undone edit">↷ Redo</button>
-      </div>
-      <div class="pill pill-green" id="zeroUploadPill">
-        <span class="dot"></span> 0 Bytes Uploaded
-      </div>
-      <div class="pill pill-blue" id="enginePill">Engine: Initializing...</div>
-      <div class="pill pill-muted" id="latencyPill">Last Op: —</div>
+
+    <div class="status">
+      <span class="status-item" id="zeroUploadPill"><span class="dot"></span>0 bytes uploaded</span>
+      <span class="status-item" id="enginePill">Engine: Initializing...</span>
+      <span class="status-item muted" id="latencyPill">Last Op: —</span>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn-ghost" id="btnUndo" disabled title="Undo last edit">↶ Undo</button>
+      <button class="btn-ghost" id="btnRedo" disabled title="Redo">↷ Redo</button>
+      <a class="btn-ghost" href="https://github.com/NReddy123/pdfx-net" target="_blank" rel="noopener">GitHub</a>
     </div>
   </header>
 
   <div class="workspace">
     <aside class="sidebar">
-      <div class="sidebar-section">
-        <span class="section-label">TOOLS (v0.7 FULL SUITE)</span>
-        <button class="nav-btn active" data-tab="redact">🛡️ PII Redactor &amp; Audit <small>NEW</small></button>
-        <button class="nav-btn" data-tab="inspect">🔍 Security &amp; Font Audit <small>NEW</small></button>
-        <button class="nav-btn" data-tab="layout">⚡ Layout Studio <small>DSL</small></button>
-        <button class="nav-btn" data-tab="merge">📎 Lossless Merge <small>NEW</small></button>
-        <button class="nav-btn" data-tab="stamp">🏷️ Incremental Stamp <small>NEW</small></button>
-        <button class="nav-btn" data-tab="forms">📝 AcroForm Filler <small>Form</small></button>
-        <button class="nav-btn" data-tab="sign">🔐 Sign Prep &amp; CLI/MCP <small>AOT</small></button>
-      </div>
+      <nav class="sidebar-section" aria-label="Tools">
+        <span class="section-label">Tools</span>
+        <button class="nav-btn active" data-tab="redact">Redact &amp; audit</button>
+        <button class="nav-btn" data-tab="inspect">Inspect</button>
+        <button class="nav-btn" data-tab="layout">Layout</button>
+        <button class="nav-btn" data-tab="merge">Merge &amp; organize</button>
+        <button class="nav-btn" data-tab="stamp">Stamp</button>
+        <button class="nav-btn" data-tab="forms">Forms</button>
+        <button class="nav-btn" data-tab="sign">Sign &amp; benchmark</button>
+      </nav>
 
       <div class="sidebar-section">
-        <span class="section-label">SPECIMEN GENERATORS</span>
-        <button class="btn-secondary full-width" id="btnSampleFakeLeak">🚨 Fake-Redacted Leak PDF</button>
-        <button class="btn-secondary full-width" id="btnSamplePii">Generate PII Sample PDF</button>
-        <button class="btn-secondary full-width" id="btnSampleForm">Generate AcroForm PDF</button>
-        <button class="btn-secondary full-width" id="btnSampleReport">Generate 3-Page Report</button>
+        <span class="section-label">Samples</span>
+        <button class="sample-btn" id="btnSampleFakeLeak">Fake-redacted PDF</button>
+        <button class="sample-btn" id="btnSamplePii">PII document</button>
+        <button class="sample-btn" id="btnSampleForm">Form PDF</button>
+        <button class="sample-btn" id="btnSampleReport">Multi-page report</button>
       </div>
 
       <div class="sidebar-footer">
-        <div class="active-file-box">
-          <span class="section-label">ACTIVE WORKSPACE PDF</span>
-          <div id="activeFileName" class="active-file-name">None loaded yet</div>
-          <div id="activeFileMeta" class="active-file-meta">Generate a specimen or drop any .pdf</div>
-          <label class="btn-outline full-width upload-label">
-            Open Local PDF
-            <input type="file" id="globalFileInput" accept="application/pdf,.pdf" hidden />
-          </label>
-          <button class="btn-primary full-width" id="btnDownloadActive" disabled>Download Active PDF</button>
-        </div>
+        <span class="section-label">Current file</span>
+        <div id="activeFileName" class="active-file-name">No file loaded</div>
+        <div id="activeFileMeta" class="active-file-meta">Load a sample or open a PDF</div>
+        <label class="btn-secondary full-width upload-label">
+          Open PDF
+          <input type="file" id="globalFileInput" accept="application/pdf,.pdf" hidden />
+        </label>
+        <button class="btn-primary full-width" id="btnDownloadActive" disabled>Download</button>
       </div>
     </aside>
 
     <main class="main-grid">
       <section class="panel controls-panel">
-        <!-- TAB 1: TRUE PII REDACTOR + FAKE-REDACTION AUDITOR -->
+        <!-- Redact & audit -->
         <div class="tab-pane active" id="tab-redact">
           <div class="pane-head">
-            <h2>True PII Redactor &amp; Fake-Redaction Security Auditor</h2>
-            <p>Audit any PDF for insecure black rectangles drawn over surviving text bytes, then permanently excise PII operators from the content stream.</p>
+            <h2>Redact &amp; audit</h2>
+            <p>Find text hidden under black boxes, then permanently remove sensitive text from the file.</p>
           </div>
-          <div class="subcard">
-            <h3>Step 1 — Scan for Fake Redactions (Covered-Text Leak Check)</h3>
+
+          <div class="block">
+            <div class="block-head"><span class="step">1</span><h3>Check for fake redactions</h3></div>
             <div class="actions-row">
-              <button class="btn-warning" id="btnAuditFakeRedactions">🔎 Scan Active PDF for Fake Redactions</button>
-              <button class="btn-secondary" id="btnLoadLeakInline">Load Leak Specimen</button>
+              <button class="btn-primary" id="btnAuditFakeRedactions">Scan current PDF</button>
+              <button class="btn-secondary" id="btnLoadLeakInline">Load sample</button>
             </div>
             <div id="auditReportBox" class="output-card hidden"></div>
           </div>
-          <div class="subcard">
-            <h3>Step 2 — Permanent Content-Stream PII Excision</h3>
+
+          <div class="block">
+            <div class="block-head"><span class="step">2</span><h3>Remove sensitive text</h3></div>
             <div class="preset-checks">
-              <label><input type="checkbox" class="pii-preset" value="\b\d{3}-\d{2}-\d{4}\b" checked /> US SSN (123-45-6789)</label>
-              <label><input type="checkbox" class="pii-preset" value="[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}" checked /> Email Addresses</label>
-              <label><input type="checkbox" class="pii-preset" value="\b(?:\d[ -]*?){13,16}\b" checked /> Credit Card / Account Numbers</label>
-              <label><input type="checkbox" class="pii-preset" value="\b[A-Z]{5}\d{4}[A-Z]\b" /> Indian PAN (ABCDE1234F)</label>
-              <label><input type="checkbox" id="chkScrubMeta" checked /> Scrub /Info, XMP &amp; Document IDs</label>
+              <label><input type="checkbox" class="pii-preset" value="\b\d{3}-\d{2}-\d{4}\b" checked /> US SSN</label>
+              <label><input type="checkbox" class="pii-preset" value="[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}" checked /> Email addresses</label>
+              <label><input type="checkbox" class="pii-preset" value="\b(?:\d[ -]*?){13,16}\b" checked /> Card / account numbers</label>
+              <label><input type="checkbox" class="pii-preset" value="\b[A-Z]{5}\d{4}[A-Z]\b" /> Indian PAN</label>
+              <label><input type="checkbox" id="chkScrubMeta" checked /> Clear metadata</label>
             </div>
-            <label class="field-label">Custom Regex or Keyword</label>
-            <input type="text" id="customRedactRegex" class="text-input" placeholder="e.g. CONFIDENTIAL|Project Apollo|\+91-\d{10}" />
+            <div>
+              <label class="field-label" for="customRedactRegex">Custom pattern (regex or keyword)</label>
+              <input type="text" id="customRedactRegex" class="text-input" placeholder="e.g. CONFIDENTIAL|Project Apollo" />
+            </div>
             <div class="actions-row">
-              <button class="btn-danger" id="btnRunRedact">Permanently Excise PII &amp; Re-Verify</button>
+              <button class="btn-danger" id="btnRunRedact">Redact and re-check</button>
             </div>
             <div id="redactReportBox" class="output-card hidden"></div>
           </div>
         </div>
 
-        <!-- TAB 2: SECURITY, FONT-EMBEDDING & OBJECT INSPECTOR -->
+        <!-- Inspect -->
         <div class="tab-pane" id="tab-inspect">
           <div class="pane-head">
-            <h2>Security, Font-Embedding &amp; Binary Structure Auditor</h2>
-            <p>Inspect PDF encryption &amp; permission flags, font embedding/subset status, bookmarks, OCG layers, attachments, and indirect objects.</p>
+            <h2>Inspect</h2>
+            <p>Encryption, permissions, fonts, bookmarks, layers, attachments and form fields.</p>
           </div>
           <div class="actions-row">
-            <button class="btn-primary" id="btnInspectNow">Run Full Audit on Active PDF</button>
+            <button class="btn-primary" id="btnInspectNow">Inspect current PDF</button>
           </div>
           <div id="inspectVisualCards" class="audit-cards"></div>
           <details class="raw-details">
-            <summary>Raw JSON Inspection Payload</summary>
-            <div id="inspectOutput" class="output-card">Click "Run Full Audit" to inspect.</div>
+            <summary>Raw JSON</summary>
+            <div id="inspectOutput" class="output-card">Run an inspection to see the full report.</div>
           </details>
         </div>
 
-        <!-- TAB 3: LAYOUT STUDIO -->
+        <!-- Layout -->
         <div class="tab-pane" id="tab-layout">
           <div class="pane-head">
-            <h2>Declarative Layout Studio (C# Fluent / JSON DSL)</h2>
-            <p>Compiles JSON templates into multi-page PDFs with auto-paginating tables and repeating headers.</p>
+            <h2>Layout</h2>
+            <p>Turn a JSON description into a multi-page PDF. Tables paginate automatically.</p>
           </div>
           <div class="preset-bar">
-            <button class="chip" data-template="invoice">Invoice Template</button>
-            <button class="chip" data-template="sla">Multi-Page SLA Audit (40 Rows)</button>
-            <button class="chip" data-template="pii">Sensitive HR Packet</button>
+            <button class="chip" data-template="invoice">Invoice</button>
+            <button class="chip" data-template="sla">40-row report</button>
+            <button class="chip" data-template="pii">HR packet</button>
           </div>
-          <textarea id="layoutJsonEditor" class="code-editor" spellcheck="false"></textarea>
+          <textarea id="layoutJsonEditor" class="code-editor" spellcheck="false" aria-label="Layout JSON"></textarea>
           <div class="actions-row">
-            <button class="btn-primary" id="btnRenderLayout">Compile JSON to PDF</button>
+            <button class="btn-primary" id="btnRenderLayout">Build PDF</button>
           </div>
         </div>
 
-        <!-- TAB 4: LOSSLESS MERGE & ORGANIZE -->
+        <!-- Merge & organize -->
         <div class="tab-pane" id="tab-merge">
           <div class="pane-head">
-            <h2>Lossless Merge, Extract &amp; Incremental Rotate</h2>
-            <p>"Nothing Quietly Disappears": preserves nested bookmarks, AcroForms (auto-namespacing collisions), OCG layers, and embedded attachments.</p>
+            <h2>Merge &amp; organize</h2>
+            <p>Combine files without losing bookmarks, forms, layers or attachments. Reorder, extract and rotate pages.</p>
           </div>
-          <div class="subcard">
-            <h3>Lossless Merge Multiple PDFs</h3>
-            <input type="file" id="mergeFilesInput" accept="application/pdf,.pdf" multiple class="file-input" />
+
+          <div class="block">
+            <h3>Merge files</h3>
+            <input type="file" id="mergeFilesInput" accept="application/pdf,.pdf" multiple class="file-input" aria-label="PDF files to merge" />
             <div class="check-grid">
-              <label><input type="checkbox" id="chkMergeBookmarks" checked /> Auto-Nest Bookmarks</label>
-              <label><input type="checkbox" id="chkMergeForms" checked /> Preserve AcroForms</label>
-              <label><input type="checkbox" id="chkMergeLayers" checked /> Preserve OCG Layers</label>
-              <label><input type="checkbox" id="chkMergeAttach" checked /> Preserve Attachments</label>
+              <label><input type="checkbox" id="chkMergeBookmarks" checked /> Bookmarks</label>
+              <label><input type="checkbox" id="chkMergeForms" checked /> Form fields</label>
+              <label><input type="checkbox" id="chkMergeLayers" checked /> Layers</label>
+              <label><input type="checkbox" id="chkMergeAttach" checked /> Attachments</label>
             </div>
             <div class="actions-row">
-              <button class="btn-primary" id="btnMergeSelected">Merge Selected Files</button>
-              <button class="btn-secondary" id="btnMergeDemoPair">Demo: Lossless Merge (Form + Leak PDF)</button>
+              <button class="btn-primary" id="btnMergeSelected">Merge</button>
+              <button class="btn-secondary" id="btnMergeDemoPair">Try with samples</button>
             </div>
           </div>
-          <div class="subcard">
-            <h3>Extract &amp; Rotate Active PDF</h3>
+
+          <div class="block">
+            <h3>Pages</h3>
             <div class="form-row">
               <div>
-                <label class="field-label">1-Based Pages (blank = all pages)</label>
-                <input type="text" id="extractRangeInput" class="text-input" placeholder="e.g. 1-2" />
+                <label class="field-label" for="extractRangeInput">Pages, in order (blank = all)</label>
+                <input type="text" id="extractRangeInput" class="text-input" placeholder="e.g. 3, 1-2" />
               </div>
               <div>
-                <label class="field-label">Rotate Delta</label>
+                <label class="field-label" for="rotateDeltaSelect">Rotate</label>
                 <select id="rotateDeltaSelect" class="text-input">
-                  <option value="0">0° (Keep)</option>
-                  <option value="90">+90° CW</option>
+                  <option value="0">None</option>
+                  <option value="90">90° clockwise</option>
                   <option value="180">180°</option>
-                  <option value="270">+270° (90° CCW)</option>
+                  <option value="270">90° counter-clockwise</option>
                 </select>
               </div>
             </div>
-            <label class="inline-check"><input type="checkbox" id="chkRotateIncremental" checked /> Use Incremental Save when rotating all pages (preserves original bytes)</label>
+            <label class="inline-check"><input type="checkbox" id="chkRotateIncremental" checked /> Keep original bytes when rotating all pages</label>
             <div class="actions-row">
-              <button class="btn-primary" id="btnExtractRotate">Apply Page Transform</button>
+              <button class="btn-primary" id="btnExtractRotate">Apply</button>
             </div>
             <div id="rotateResultBox" class="output-card hidden"></div>
           </div>
         </div>
 
-        <!-- TAB 5: INCREMENTAL STAMP & BATES -->
+        <!-- Stamp -->
         <div class="tab-pane" id="tab-stamp">
           <div class="pane-head">
-            <h2>Watermark, Header &amp; Bates Numbering (Incremental Save)</h2>
-            <p>Append stamps as a byte-preserving incremental PDF update (/Prev XRef) or perform a clean full rewrite.</p>
+            <h2>Stamp</h2>
+            <p>Add a watermark, header and Bates numbers. Optionally append changes without touching the original bytes.</p>
           </div>
           <div class="form-grid">
             <div>
-              <label class="field-label">Diagonal Watermark</label>
+              <label class="field-label" for="stampWatermark">Watermark</label>
               <input type="text" id="stampWatermark" class="text-input" value="CONFIDENTIAL" />
             </div>
             <div>
-              <label class="field-label">Bates Prefix</label>
+              <label class="field-label" for="stampHeader">Header — use {{page}} and {{pages}}</label>
+              <input type="text" id="stampHeader" class="text-input" value="Controlled copy — Page {{page}} of {{pages}}" />
+            </div>
+            <div>
+              <label class="field-label" for="stampBatesPrefix">Bates prefix</label>
               <input type="text" id="stampBatesPrefix" class="text-input" value="DISC-" />
             </div>
             <div>
-              <label class="field-label">Bates Start Number</label>
+              <label class="field-label" for="stampBatesStart">Bates start</label>
               <input type="number" id="stampBatesStart" class="text-input" value="1001" />
             </div>
-            <div>
-              <label class="field-label">Header Text ({{page}} / {{pages}})</label>
-              <input type="text" id="stampHeader" class="text-input" value="PDFX CONTROLLED COPY — Page {{page}} of {{pages}}" />
-            </div>
           </div>
-          <label class="inline-check"><input type="checkbox" id="chkStampIncremental" checked /> <strong>Incremental Save</strong> — keep original PDF bytes byte-for-byte intact &amp; append /Prev XRef</label>
+          <label class="inline-check"><input type="checkbox" id="chkStampIncremental" checked /> Keep original bytes (incremental save)</label>
           <div class="actions-row">
-            <button class="btn-primary" id="btnApplyStamp">Stamp Active PDF</button>
+            <button class="btn-primary" id="btnApplyStamp">Stamp</button>
           </div>
           <div id="stampResultBox" class="output-card hidden"></div>
         </div>
 
-        <!-- TAB 6: ACROFORMS -->
+        <!-- Forms -->
         <div class="tab-pane" id="tab-forms">
           <div class="pane-head">
-            <h2>AcroForm Discovery, Filling &amp; Flattening</h2>
-            <p>Discover interactive PDF fields, edit values live, and optionally flatten into permanent page content.</p>
+            <h2>Forms</h2>
+            <p>Find form fields, fill them in, and optionally flatten them into the page.</p>
           </div>
           <div class="actions-row">
-            <button class="btn-secondary" id="btnScanForms">Scan Active PDF Fields</button>
-            <label class="inline-check"><input type="checkbox" id="chkFlattenForm" checked /> Flatten into static PDF text</label>
+            <button class="btn-secondary" id="btnScanForms">Find fields</button>
+            <label class="inline-check"><input type="checkbox" id="chkFlattenForm" checked /> Flatten after filling</label>
           </div>
-          <div id="formsListContainer" class="output-card">Click "Generate AcroForm PDF" on the left or scan your uploaded form PDF.</div>
+          <div id="formsListContainer" class="fields-box">Load the form sample, or open a PDF with form fields.</div>
           <div class="actions-row">
-            <button class="btn-primary" id="btnApplyFormFill" disabled>Fill &amp; Save PDF</button>
+            <button class="btn-primary" id="btnApplyFormFill" disabled>Fill and save</button>
           </div>
         </div>
 
-        <!-- TAB 7: SIGN PREP, BENCHMARK & AGENT CLI/MCP -->
+        <!-- Sign & benchmark -->
         <div class="tab-pane" id="tab-sign">
           <div class="pane-head">
-            <h2>External Sign Prep, Benchmarks &amp; Agent MCP Server</h2>
-            <p>Prepare Adobe.PPKLite /ByteRange SHA-256 digests locally, benchmark worker throughput, or wire NativeAOT <code>PdfX.Cli</code> into your AI agent.</p>
+            <h2>Sign &amp; benchmark</h2>
+            <p>Prepare a signature placeholder and SHA-256 digest for an external signer, or measure engine speed.</p>
           </div>
           <div class="form-grid">
             <div>
-              <label class="field-label">Signer Name</label>
-              <input type="text" id="signName" class="text-input" value="Enterprise Lead Architect" />
+              <label class="field-label" for="signName">Signer</label>
+              <input type="text" id="signName" class="text-input" value="Lead Architect" />
             </div>
             <div>
-              <label class="field-label">Reason</label>
-              <input type="text" id="signReason" class="text-input" value="Approved Zero-Upload Release" />
+              <label class="field-label" for="signReason">Reason</label>
+              <input type="text" id="signReason" class="text-input" value="Approved release" />
             </div>
           </div>
           <div class="actions-row">
-            <button class="btn-primary" id="btnPrepareSign">Prepare /ByteRange &amp; SHA-256</button>
-            <button class="btn-secondary" id="btnRunBenchmark">Run 25-Doc Benchmark</button>
+            <button class="btn-primary" id="btnPrepareSign">Prepare signature</button>
+            <button class="btn-secondary" id="btnRunBenchmark">Run benchmark</button>
           </div>
           <div id="signOutput" class="output-card hidden"></div>
-          <div class="subcard">
-            <h3>NativeAOT CLI &amp; --compact MCP Server Config</h3>
-            <pre class="output-card" style="margin:0">{
+
+          <div class="block">
+            <h3>Use from the command line or an AI agent</h3>
+            <p class="hint">The same engine ships as a native <code>pdfx</code> CLI with a built-in MCP server.</p>
+            <pre class="output-card">{
   "mcpServers": {
     "pdfx": {
       "command": "pdfx",
@@ -260,15 +266,15 @@
 
       <section class="panel preview-panel">
         <div class="preview-header">
-          <span>Live Client-Side PDF Preview</span>
-          <span id="previewStats" class="muted">No document rendered</span>
+          <span>Preview</span>
+          <span id="previewStats" class="muted">Nothing to show</span>
         </div>
         <div class="preview-body" id="previewDropzone">
-          <iframe id="pdfPreviewFrame" title="Live PDF Preview"></iframe>
+          <iframe id="pdfPreviewFrame" title="PDF preview"></iframe>
           <div id="previewEmpty" class="preview-empty">
-            <div class="empty-icon">📄</div>
-            <h3>Drop any PDF here</h3>
-            <p>Open DevTools → Network tab to verify <strong>0 bytes leave your machine</strong>.</p>
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
+            <h3>Drop a PDF here</h3>
+            <p>Files are processed in your browser and never uploaded.</p>
           </div>
         </div>
       </section>
