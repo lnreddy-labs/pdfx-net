@@ -1,0 +1,5 @@
+crashes/
+*.crash
+crash-*
+timeout-*
+oom-*
