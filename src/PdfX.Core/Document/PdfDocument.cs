@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using PdfX.Core.IO;
 using PdfX.Core.Syntax;
+using PdfX.Core.Text;
 
 namespace PdfX.Core.Document;
 
@@ -459,6 +460,37 @@ public sealed class PdfDocument : IDisposable
             return ms.ToArray();
         }
         return Array.Empty<byte>();
+    }
+
+    /// <summary>
+    /// Extracts decoded text runs with device-space bounding boxes from a single page
+    /// (including nested Form XObjects) using <see cref="PdfTextInterpreter"/>.
+    /// </summary>
+    public IReadOnlyList<PdfTextRun> ExtractPageTextRuns(int pageIndex) =>
+        PdfTextInterpreter.InterpretPage(this, pageIndex).TextRuns;
+
+    /// <summary>
+    /// Extracts decoded Unicode plain text from a single page using <see cref="PdfTextInterpreter"/>.
+    /// </summary>
+    public string ExtractPageText(int pageIndex) =>
+        PdfTextInterpreter.ExtractPageText(this, pageIndex);
+
+    /// <summary>
+    /// Extracts decoded Unicode plain text from all pages in the document.
+    /// </summary>
+    public string ExtractText()
+    {
+        int count = PageCount;
+        if (count == 0) return "";
+        var sb = new StringBuilder();
+        for (int i = 0; i < count; i++)
+        {
+            string pageText = ExtractPageText(i);
+            if (pageText.Length == 0) continue;
+            if (sb.Length > 0) sb.Append("\n\n");
+            sb.Append(pageText);
+        }
+        return sb.ToString();
     }
 
     public void SetPageContentBytes(int pageIndex, byte[] contentBytes, bool compress = true)
