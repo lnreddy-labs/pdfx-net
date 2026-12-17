@@ -1,10 +1,20 @@
-name: Build, Test, qpdf-Verify & Publish (NuGet + npm + NativeAOT CLI)
+name: Build, Test, qpdf-Verify & Deploy Pages
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
   build-and-verify:
@@ -41,9 +51,10 @@ jobs:
             ]
           }
           EOF
-          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- render artifacts/qpdf-smoke/spec.json artifacts/qpdf-smoke/generated.pdf --root artifacts/qpdf-smoke
-          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- stamp artifacts/qpdf-smoke/generated.pdf artifacts/qpdf-smoke/incremental.pdf --watermark VERIFIED --root artifacts/qpdf-smoke
-          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- redact artifacts/qpdf-smoke/generated.pdf artifacts/qpdf-smoke/redacted.pdf "\b\d{3}-\d{2}-\d{4}\b" --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- render spec.json generated.pdf --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- stamp generated.pdf incremental.pdf --watermark VERIFIED --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- redact generated.pdf redacted.pdf "\b\d{3}-\d{2}-\d{4}\b" --root artifacts/qpdf-smoke
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- audit-redactions redacted.pdf --root artifacts/qpdf-smoke
           qpdf --check artifacts/qpdf-smoke/generated.pdf
           qpdf --check artifacts/qpdf-smoke/incremental.pdf
           qpdf --check artifacts/qpdf-smoke/redacted.pdf
@@ -59,9 +70,32 @@ jobs:
           mkdir -p packages/pdfx-wasm/wasm demo/wasm
           cp -r artifacts/wasm/* packages/pdfx-wasm/wasm/
           cp -r artifacts/wasm/* demo/wasm/
+          touch demo/.nojekyll
 
       - name: Build npm TypeScript Package
         working-directory: packages/pdfx-wasm
         run: |
           npm install
           npm run build
+
+      - name: Configure GitHub Pages
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Upload PdfX Studio (with NetWasm Worker) Pages Artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: demo
+
+  deploy-pages:
+    needs: build-and-verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy PdfX Studio to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

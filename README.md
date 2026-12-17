@@ -1,6 +1,11 @@
 # PdfX v0.7 — Zero-Upload NetWasm PDF Engine, Security Auditor & Agent CLI/MCP
 
+[![Build, Test, qpdf-Verify & Deploy Pages](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-PdfX%20Studio%20(NetWasm)-2563EB)](https://nreddy123.github.io/pdfx-net/)
+
 A reflection-free, `Span<byte>`-based PDF 1.4–2.0 engine targeting **NuGet (`net10.0;net10.0-netwasm`)**, **npm (`@pdfx/wasm`)**, and a **NativeAOT CLI / MCP Server (`pdfx`)** from one C# codebase.
+
+**[Try PdfX Studio v0.7 Live on GitHub Pages (100% Zero-Upload NetWasm C# Worker)](https://nreddy123.github.io/pdfx-net/)**
 
 ## What's New in Phase 2 (v0.7.0-preview.1)
 
