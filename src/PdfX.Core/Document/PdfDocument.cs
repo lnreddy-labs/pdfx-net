@@ -43,12 +43,17 @@ public sealed class PdfDocument : IDisposable
     private byte[]? _originalBytes;
     private long _originalStartXRef = -1;
     private readonly HashSet<int> _dirtyObjectIds = [];
+    private readonly List<string> _repairWarnings = [];
+    private PdfParserOptions _parserOptions = PdfParserOptions.Default;
 
     public string Version { get; set; } = "1.7";
     public Dictionary<int, PdfObject> Objects { get; } = [];
     public PdfDictionary Trailer { get; private set; } = new();
     public bool HasDamagedXRefGenerations { get; set; }
-    public bool CanIncrementalSave => _originalBytes is { Length: > 0 } && _originalStartXRef >= 0 && !HasDamagedXRefGenerations;
+    public bool WasRepaired { get; private set; }
+    public IReadOnlyList<string> RepairWarnings => _repairWarnings;
+    public PdfParserOptions ParserOptions => _parserOptions;
+    public bool CanIncrementalSave => _originalBytes is { Length: > 0 } && _originalStartXRef >= 0 && !HasDamagedXRefGenerations && !WasRepaired;
     public IReadOnlySet<int> DirtyObjectIds => _dirtyObjectIds;
 
     private PdfDocument() { }
@@ -76,9 +81,12 @@ public sealed class PdfDocument : IDisposable
         return doc;
     }
 
-    public static PdfDocument Open(ReadOnlyMemory<byte> pdfBytes)
+    public static PdfDocument Open(ReadOnlyMemory<byte> pdfBytes) => Open(pdfBytes, null);
+
+    public static PdfDocument Open(ReadOnlyMemory<byte> pdfBytes, PdfParserOptions? options)
     {
-        var parser = new PdfParser(pdfBytes);
+        var effectiveOptions = options ?? PdfParserOptions.Default;
+        var parser = new PdfParser(pdfBytes, effectiveOptions);
         var parsed = parser.ParseAll();
         var doc = new PdfDocument
         {
@@ -86,8 +94,11 @@ public sealed class PdfDocument : IDisposable
             Trailer = parsed.Trailer,
             _originalBytes = pdfBytes.ToArray(),
             _originalStartXRef = parsed.StartXRefOffset,
-            HasDamagedXRefGenerations = parsed.HasDamagedXRefGenerations
+            HasDamagedXRefGenerations = parsed.HasDamagedXRefGenerations,
+            WasRepaired = parsed.WasRepaired,
+            _parserOptions = effectiveOptions
         };
+        doc._repairWarnings.AddRange(parsed.RepairWarnings);
 
         int maxId = 0;
         foreach (var kv in parsed.Objects)
@@ -121,12 +132,38 @@ public sealed class PdfDocument : IDisposable
 
     public PdfObject? Resolve(PdfObject? obj)
     {
-        while (obj is PdfIndirectRef ir)
+        if (obj is not PdfIndirectRef firstRef)
+            return obj;
+
+        int depth = 0;
+        int firstId = firstRef.ObjectNumber;
+        HashSet<int>? visited = null;
+        PdfObject? current = firstRef;
+
+        while (current is PdfIndirectRef ir)
         {
-            if (!Objects.TryGetValue(ir.ObjectNumber, out obj))
+            depth++;
+            if (depth > _parserOptions.MaxIndirectRefDepth)
+                throw new PdfLimitException(nameof(PdfParserOptions.MaxIndirectRefDepth),
+                    $"Indirect reference resolution depth exceeded {_parserOptions.MaxIndirectRefDepth}.");
+
+            if (depth == 2)
+            {
+                if (ir.ObjectNumber == firstId)
+                    throw new PdfLimitException(nameof(PdfParserOptions.MaxIndirectRefDepth),
+                        $"Cyclic indirect object reference detected at object {ir.ObjectNumber}.");
+                visited = [firstId, ir.ObjectNumber];
+            }
+            else if (visited is not null && !visited.Add(ir.ObjectNumber))
+            {
+                throw new PdfLimitException(nameof(PdfParserOptions.MaxIndirectRefDepth),
+                    $"Cyclic indirect object reference detected at object {ir.ObjectNumber}.");
+            }
+
+            if (!Objects.TryGetValue(ir.ObjectNumber, out current))
                 return null;
         }
-        return obj;
+        return current;
     }
 
     public PdfIndirectRef? CatalogRef => Trailer.GetRef("Root");
@@ -137,12 +174,13 @@ public sealed class PdfDocument : IDisposable
     {
         var result = new List<PdfIndirectRef>();
         if (PagesRootRef is not null)
-            CollectPages(PagesRootRef, result);
+            CollectPages(PagesRootRef, result, new HashSet<int>());
         return result;
     }
 
-    private void CollectPages(PdfIndirectRef nodeRef, List<PdfIndirectRef> acc)
+    private void CollectPages(PdfIndirectRef nodeRef, List<PdfIndirectRef> acc, HashSet<int> visited)
     {
+        if (!visited.Add(nodeRef.ObjectNumber)) return;
         if (Resolve(nodeRef) is not PdfDictionary dict) return;
         string? type = dict.GetName("Type");
         if (type == "Page")
@@ -153,7 +191,7 @@ public sealed class PdfDocument : IDisposable
         if (Resolve(dict["Kids"]) is PdfArray kids)
         {
             foreach (var item in kids.Items)
-                if (item is PdfIndirectRef kidRef) CollectPages(kidRef, acc);
+                if (item is PdfIndirectRef kidRef) CollectPages(kidRef, acc, visited);
         }
     }
 
@@ -183,7 +221,8 @@ public sealed class PdfDocument : IDisposable
     public double[] ResolveMediaBox(PdfDictionary? pageDict)
     {
         var cur = pageDict;
-        while (cur is not null)
+        int hops = 0;
+        while (cur is not null && hops++ < _parserOptions.MaxIndirectRefDepth)
         {
             if (Resolve(cur["MediaBox"]) is PdfArray arr && arr.Count == 4)
                 return arr.ToDoubleArray();
@@ -444,7 +483,7 @@ public sealed class PdfDocument : IDisposable
         if (pageDict is null) return Array.Empty<byte>();
 
         var contents = Resolve(pageDict["Contents"]);
-        if (contents is PdfStream single) return single.GetDecodedBytes();
+        if (contents is PdfStream single) return single.GetDecodedBytes(_parserOptions);
         if (contents is PdfArray arr)
         {
             using var ms = new MemoryStream();
@@ -452,7 +491,7 @@ public sealed class PdfDocument : IDisposable
             {
                 if (Resolve(item) is PdfStream stm)
                 {
-                    var decoded = stm.GetDecodedBytes();
+                    var decoded = stm.GetDecodedBytes(_parserOptions);
                     ms.Write(decoded, 0, decoded.Length);
                     ms.WriteByte((byte)'\n');
                 }
@@ -561,6 +600,7 @@ public sealed class PdfDocument : IDisposable
         bool canInc = options.Incremental
                       && _originalBytes is { Length: > 0 }
                       && _originalStartXRef >= 0
+                      && !WasRepaired
                       && (!HasDamagedXRefGenerations || !options.AutoFallbackOnDamagedXRef);
 
         if (canInc)
@@ -578,6 +618,7 @@ public sealed class PdfDocument : IDisposable
         bool willUseInc = options.Incremental
                           && _originalBytes is { Length: > 0 }
                           && _originalStartXRef >= 0
+                          && !WasRepaired
                           && (!HasDamagedXRefGenerations || !options.AutoFallbackOnDamagedXRef);
 
         var bytes = ToArray(options);

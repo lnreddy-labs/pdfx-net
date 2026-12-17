@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using System.Text;
+using PdfX.Core.Filters;
+using PdfX.Core.IO;
 
 namespace PdfX.Core.Syntax;
 
@@ -197,36 +199,12 @@ public sealed class PdfStream : PdfObject
         RawBytes = rawBytes;
     }
 
-    public byte[] GetDecodedBytes()
-    {
-        var filterObj = Dictionary["Filter"];
-        if (filterObj is null) return RawBytes;
+    public byte[] GetDecodedBytes() => GetDecodedResult(null).Bytes;
 
-        var filters = new List<string>();
-        if (filterObj is PdfName single) filters.Add(single.Value);
-        else if (filterObj is PdfArray arr)
-        {
-            foreach (var item in arr.Items)
-                if (item is PdfName n) filters.Add(n.Value);
-        }
+    public byte[] GetDecodedBytes(PdfParserOptions? options) => GetDecodedResult(options).Bytes;
 
-        byte[] current = RawBytes;
-        for (int i = 0; i < filters.Count; i++)
-        {
-            if (filters[i] == "FlateDecode" || filters[i] == "Fl")
-            {
-                current = DecompressFlate(current);
-                var decodeParms = GetDecodeParms(i);
-                if (decodeParms is not null)
-                    current = ApplyPredictor(current, decodeParms);
-            }
-            else if (filters[i] == "ASCIIHexDecode")
-            {
-                current = PdfLexer.DecodeHexString(current);
-            }
-        }
-        return current;
-    }
+    public PdfFilterDecodeResult GetDecodedResult(PdfParserOptions? options = null) =>
+        PdfFilterPipeline.Decode(Dictionary, RawBytes, options);
 
     public void SetUncompressedBytes(byte[] plainBytes, bool compress = true)
     {
@@ -246,91 +224,6 @@ public sealed class PdfStream : PdfObject
             Dictionary.Remove("DecodeParms");
         }
         Dictionary.SetInt("Length", RawBytes.Length);
-    }
-
-    private PdfDictionary? GetDecodeParms(int index)
-    {
-        var parms = Dictionary["DecodeParms"];
-        if (parms is PdfDictionary d) return d;
-        if (parms is PdfArray a && index < a.Count && a[index] is PdfDictionary ad) return ad;
-        return null;
-    }
-
-    private static byte[] DecompressFlate(byte[] data)
-    {
-        try
-        {
-            using var input = new MemoryStream(data);
-            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
-            using var output = new MemoryStream();
-            zlib.CopyTo(output);
-            return output.ToArray();
-        }
-        catch
-        {
-            using var input = new MemoryStream(data);
-            using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-            using var output = new MemoryStream();
-            deflate.CopyTo(output);
-            return output.ToArray();
-        }
-    }
-
-    private static byte[] ApplyPredictor(byte[] data, PdfDictionary parms)
-    {
-        int predictor = (int)(parms.GetInt("Predictor") ?? 1);
-        if (predictor < 10) return data;
-
-        int columns = (int)(parms.GetInt("Columns") ?? 1);
-        int colors = (int)(parms.GetInt("Colors") ?? 1);
-        int bpc = (int)(parms.GetInt("BitsPerComponent") ?? 8);
-        int bytesPerPixel = Math.Max(1, (colors * bpc + 7) / 8);
-        int rowBytes = (columns * colors * bpc + 7) / 8;
-        int stride = rowBytes + 1;
-
-        if (stride <= 1 || data.Length < stride) return data;
-
-        int rows = data.Length / stride;
-        var output = new byte[rows * rowBytes];
-        var prevRow = new byte[rowBytes];
-
-        for (int r = 0; r < rows; r++)
-        {
-            int srcOffset = r * stride;
-            int dstOffset = r * rowBytes;
-            byte filterType = data[srcOffset];
-
-            for (int c = 0; c < rowBytes; c++)
-            {
-                byte raw = data[srcOffset + 1 + c];
-                byte left = c >= bytesPerPixel ? output[dstOffset + c - bytesPerPixel] : (byte)0;
-                byte up = prevRow[c];
-                byte upLeft = c >= bytesPerPixel ? prevRow[c - bytesPerPixel] : (byte)0;
-
-                byte decoded = filterType switch
-                {
-                    0 => raw,
-                    1 => (byte)(raw + left),
-                    2 => (byte)(raw + up),
-                    3 => (byte)(raw + ((left + up) >> 1)),
-                    4 => (byte)(raw + Paeth(left, up, upLeft)),
-                    _ => raw
-                };
-                output[dstOffset + c] = decoded;
-            }
-            Buffer.BlockCopy(output, dstOffset, prevRow, 0, rowBytes);
-        }
-        return output;
-    }
-
-    private static byte Paeth(byte a, byte b, byte c)
-    {
-        int p = a + b - c;
-        int pa = Math.Abs(p - a);
-        int pb = Math.Abs(p - b);
-        int pc = Math.Abs(p - c);
-        if (pa <= pb && pa <= pc) return a;
-        return pb <= pc ? b : c;
     }
 
     public override PdfObject DeepClone() => new PdfStream((PdfDictionary)Dictionary.DeepClone(), RawBytes.ToArray());
