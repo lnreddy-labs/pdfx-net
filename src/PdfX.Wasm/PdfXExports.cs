@@ -223,7 +223,15 @@ public static partial class PdfXExports
             ?? new SignPrepareRequest();
 
         using var doc = PdfDocument.Open(pdfBytes);
-        var pkg = PdfExternalSignature.PrepareForExternalSigning(doc, req.SignerName, req.Reason, req.Location);
+        var pkg = PdfExternalSignature.PrepareForExternalSigning(doc, new PdfSignaturePrepareOptions
+        {
+            SignerName = req.SignerName,
+            Reason = req.Reason,
+            Location = req.Location,
+            FieldName = req.FieldName,
+            SubFilter = req.SubFilter,
+            Incremental = req.Incremental
+        });
         var resp = new SignPrepareResponse
         {
             ByteRange = pkg.ByteRange,
@@ -233,6 +241,19 @@ public static partial class PdfXExports
             PreparedPdfBase64 = Convert.ToBase64String(pkg.PreparedPdfBytes)
         };
         return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.SignPrepareResponse);
+    }
+
+    [JSExport]
+    public static byte[] EmbedExternalSignature(byte[] preparedPdfBytes, byte[] derCmsSignature)
+    {
+        return PdfExternalSignature.EmbedDetachedCmsSignature(preparedPdfBytes, derCmsSignature);
+    }
+
+    [JSExport]
+    public static string VerifySignatures(byte[] pdfBytes)
+    {
+        var report = PdfSignatureVerifier.Verify(pdfBytes);
+        return JsonSerializer.Serialize(report, PdfXWorkerJsonContext.Default.PdfSignatureVerificationReport);
     }
 
     [JSExport]

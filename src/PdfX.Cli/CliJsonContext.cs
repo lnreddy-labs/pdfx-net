@@ -48,12 +48,16 @@ public sealed class ScriptBatchFile
 [JsonSerializable(typeof(PdfMetadata))]
 [JsonSerializable(typeof(PdfSecurityInfo))]
 [JsonSerializable(typeof(PdfPermissions))]
+[JsonSerializable(typeof(PdfSignatureVerificationReport))]
+[JsonSerializable(typeof(PdfSignatureVerificationEntry))]
+[JsonSerializable(typeof(SignerCertificateInfo))]
 [JsonSerializable(typeof(FontAuditEntry))]
 [JsonSerializable(typeof(AcroFormFieldInfo))]
 [JsonSerializable(typeof(ScriptBatchFile))]
 [JsonSerializable(typeof(ScriptStep))]
 [JsonSerializable(typeof(JsonObject))]
 [JsonSerializable(typeof(JsonArray))]
+[JsonSerializable(typeof(string))]
 public sealed partial class CliJsonContext : JsonSerializerContext
 {
 }

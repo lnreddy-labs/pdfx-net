@@ -1,3 +1,5 @@
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using PdfX.Core.Document;
@@ -35,7 +37,13 @@ public sealed class ToolDispatcher
         new("pdf_render_layout", "Compile a PdfX DocumentSpec JSON file into a multi-page PDF with auto-paginating tables.", false,
             """{"type":"object","properties":{"specFile":{"type":"string"},"output":{"type":"string"}},"required":["specFile","output"]}"""),
         new("pdf_sign_prep", "Prepare Adobe.PPKLite /ByteRange signature placeholder and compute exact SHA-256 digest for external signing.", false,
-            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"signer":{"type":"string"},"reason":{"type":"string"}},"required":["input","output","signer"]}"""),
+            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"signer":{"type":"string"},"reason":{"type":"string"},"field":{"type":"string"},"subFilter":{"type":"string"},"incremental":{"type":"boolean"}},"required":["input","output","signer"]}"""),
+        new("pdf_sign_embed", "Embed a DER-encoded CMS/PKCS#7 detached signature into a prepared PDF /Contents placeholder without shifting bytes.", false,
+            """{"type":"object","properties":{"input":{"type":"string"},"signature":{"type":"string"},"output":{"type":"string"}},"required":["input","signature","output"]}"""),
+        new("pdf_sign", "Sign a PDF locally using a PKCS#12 (.pfx/.p12) certificate as an incremental update (adbe.pkcs7.detached or ETSI.CAdES.detached).", false,
+            """{"type":"object","properties":{"input":{"type":"string"},"pfx":{"type":"string"},"passwordEnv":{"type":"string"},"field":{"type":"string"},"output":{"type":"string"},"signer":{"type":"string"},"reason":{"type":"string"},"location":{"type":"string"},"subFilter":{"type":"string"},"incremental":{"type":"boolean"}},"required":["input","pfx","output"]}"""),
+        new("pdf_verify_signatures", "Verify all PDF digital signatures: ByteRange sanity, SHA digest vs CMS messageDigest, cryptographic validity, cert details, and post-signing modifications.", false,
+            """{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"""),
         new("pdf_encrypt", "Encrypt a PDF using Standard AES-128 or RC4-128 security handler.", false,
             """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"userPassword":{"type":"string"},"ownerPassword":{"type":"string"},"useAes128":{"type":"boolean"}},"required":["input","output","userPassword"]}"""),
         new("pdf_unlock", "Decrypt a password-protected PDF (RC4-40/128, AES-128, AES-256) to an unlocked copy.", false,
@@ -54,6 +62,9 @@ public sealed class ToolDispatcher
             "pdf_fill_forms" => RunFillForms(args),
             "pdf_render_layout" => RunRenderLayout(args),
             "pdf_sign_prep" => RunSignPrep(args),
+            "pdf_sign_embed" => RunSignEmbed(args),
+            "pdf_sign" => RunSign(args),
+            "pdf_verify_signatures" => RunVerifySignatures(args),
             "pdf_encrypt" => RunEncrypt(args),
             "pdf_unlock" => RunUnlock(args),
             _ => throw new ArgumentException($"Unknown tool '{toolName}'.")
@@ -179,11 +190,95 @@ public sealed class ToolDispatcher
         string output = _guard.ResolveSafePath(GetStr(args, "output"));
         string signer = GetStr(args, "signer");
         string reason = args["reason"]?.GetValue<string>() ?? "Signed via PdfX.Cli";
+        string? field = args["field"]?.GetValue<string>();
+        string subFilter = args["subFilter"]?.GetValue<string>() ?? "adbe.pkcs7.detached";
+        bool incremental = args["incremental"]?.GetValue<bool>() ?? true;
 
         using var doc = PdfDocument.Open(File.ReadAllBytes(input));
-        var pkg = PdfExternalSignature.PrepareForExternalSigning(doc, signer, reason);
+        var pkg = PdfExternalSignature.PrepareForExternalSigning(doc, new PdfSignaturePrepareOptions
+        {
+            SignerName = signer,
+            Reason = reason,
+            FieldName = field,
+            SubFilter = subFilter,
+            Incremental = incremental
+        });
         WriteAtomic(output, pkg.PreparedPdfBytes);
-        return $"{{\"status\":\"ok\",\"sha256DigestHex\":\"{pkg.Sha256DigestHex}\",\"byteRange\":[{string.Join(",", pkg.ByteRange)}]}}";
+        return $"{{\"status\":\"ok\",\"fieldName\":{JsonSerializer.Serialize(pkg.FieldName, CliJsonContext.Default.String)},\"usedIncrementalSave\":{pkg.UsedIncrementalSave.ToString().ToLowerInvariant()},\"sha256DigestHex\":\"{pkg.Sha256DigestHex}\",\"byteRange\":[{string.Join(",", pkg.ByteRange)}]}}";
+    }
+
+    private string RunSignEmbed(JsonObject args)
+    {
+        string input = _guard.ResolveSafePath(GetStr(args, "input"));
+        string signaturePath = _guard.ResolveSafePath(GetStr(args, "signature"));
+        string output = _guard.ResolveSafePath(GetStr(args, "output"));
+
+        byte[] preparedBytes = File.ReadAllBytes(input);
+        byte[] derSignature = ReadCmsSignatureBytes(signaturePath);
+        byte[] signedBytes = PdfExternalSignature.EmbedDetachedCmsSignature(preparedBytes, derSignature);
+        WriteAtomic(output, signedBytes);
+        return $"{{\"status\":\"ok\",\"bytes\":{signedBytes.Length},\"embeddedSignatureBytes\":{derSignature.Length}}}";
+    }
+
+    private string RunSign(JsonObject args)
+    {
+        string input = _guard.ResolveSafePath(GetStr(args, "input"));
+        string pfxPath = _guard.ResolveSafePath(GetStr(args, "pfx"));
+        string output = _guard.ResolveSafePath(GetStr(args, "output"));
+        string? passwordEnv = args["passwordEnv"]?.GetValue<string>();
+        string? field = args["field"]?.GetValue<string>();
+        string? signer = args["signer"]?.GetValue<string>();
+        string reason = args["reason"]?.GetValue<string>() ?? "Digitally signed via PdfX";
+        string location = args["location"]?.GetValue<string>() ?? "Local Signer";
+        string subFilter = args["subFilter"]?.GetValue<string>() ?? "adbe.pkcs7.detached";
+        bool incremental = args["incremental"]?.GetValue<bool>() ?? true;
+
+        string? password = string.IsNullOrWhiteSpace(passwordEnv)
+            ? null
+            : Environment.GetEnvironmentVariable(passwordEnv);
+
+        using var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, password, X509KeyStorageFlags.EphemeralKeySet);
+        using var doc = PdfDocument.Open(File.ReadAllBytes(input));
+
+        var result = PdfLocalSigner.SignDocument(doc, cert, new PdfSignaturePrepareOptions
+        {
+            SignerName = signer ?? "",
+            Reason = reason,
+            Location = location,
+            FieldName = field,
+            SubFilter = subFilter,
+            Incremental = incremental
+        });
+
+        WriteAtomic(output, result.SignedPdfBytes);
+        return $"{{\"status\":\"ok\",\"fieldName\":{JsonSerializer.Serialize(result.FieldName, CliJsonContext.Default.String)},\"subFilter\":{JsonSerializer.Serialize(result.SubFilter, CliJsonContext.Default.String)},\"usedIncrementalSave\":{result.UsedIncrementalSave.ToString().ToLowerInvariant()},\"sha256DigestHex\":\"{result.Sha256DigestHex}\",\"byteRange\":[{string.Join(",", result.ByteRange)}],\"cmsSignatureLength\":{result.CmsSignatureLength},\"bytes\":{result.SignedPdfBytes.Length}}}";
+    }
+
+    private string RunVerifySignatures(JsonObject args)
+    {
+        string input = _guard.ResolveSafePath(GetStr(args, "input"));
+        byte[] bytes = File.ReadAllBytes(input);
+        var report = PdfSignatureVerifier.Verify(bytes);
+        return JsonSerializer.Serialize(report, CliJsonContext.Default.PdfSignatureVerificationReport);
+    }
+
+    private static byte[] ReadCmsSignatureBytes(string signaturePath)
+    {
+        byte[] raw = File.ReadAllBytes(signaturePath);
+        if (raw.Length >= 11 && raw.AsSpan(0, 11).SequenceEqual("-----BEGIN "u8))
+        {
+            string pem = Encoding.ASCII.GetString(raw);
+            var sb = new StringBuilder();
+            foreach (string line in pem.Split('\n'))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("-----", StringComparison.Ordinal))
+                    continue;
+                sb.Append(trimmed);
+            }
+            return Convert.FromBase64String(sb.ToString());
+        }
+        return raw;
     }
 
     private string RunEncrypt(JsonObject args)

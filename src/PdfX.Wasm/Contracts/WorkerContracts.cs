@@ -91,6 +91,9 @@ public sealed class SignPrepareRequest
     public string SignerName { get; set; } = "PdfX User";
     public string Reason { get; set; } = "Zero-Upload Client Approval";
     public string Location { get; set; } = "Browser Wasm Worker";
+    public string? FieldName { get; set; }
+    public string SubFilter { get; set; } = "adbe.pkcs7.detached";
+    public bool Incremental { get; set; } = true;
 }
 
 public sealed class SignPrepareResponse
@@ -147,6 +150,9 @@ public sealed class EncryptRequest
 [JsonSerializable(typeof(FillFormsRequest))]
 [JsonSerializable(typeof(SignPrepareRequest))]
 [JsonSerializable(typeof(SignPrepareResponse))]
+[JsonSerializable(typeof(PdfSignatureVerificationReport))]
+[JsonSerializable(typeof(PdfSignatureVerificationEntry))]
+[JsonSerializable(typeof(SignerCertificateInfo))]
 [JsonSerializable(typeof(PageIndicesRequest))]
 [JsonSerializable(typeof(MergeBatchRequest))]
 [JsonSerializable(typeof(EncryptRequest))]

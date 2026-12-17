@@ -84,7 +84,7 @@ public sealed class McpStdioServer
             tools.Add((JsonNode)new JsonObject
             {
                 ["name"] = "tool_search",
-                ["description"] = "Search additional PdfX tools (merge, stamp, fill_forms, render_layout, sign_prep, encrypt, unlock) by keyword.",
+                ["description"] = "Search additional PdfX tools (merge, stamp, fill_forms, render_layout, sign_prep, sign_embed, sign, verify_signatures, encrypt, unlock) by keyword.",
                 ["inputSchema"] = JsonNode.Parse("""{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}""")
             });
             tools.Add((JsonNode)new JsonObject
