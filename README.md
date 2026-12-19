@@ -41,15 +41,15 @@ dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o art
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| PDF Parser & Writer (`Span<byte>`) | Available | PDF 1.4–1.7 core objects, XRef tables/streams, xref recovery, parser resource limits |
+| PDF Parser & Writer (`Span<byte>`) | Available | PDF 1.4–2.0 core objects, classic XRef & compressed `/ObjStm` + `/Type /XRef` stream writing, xref recovery, parser resource limits |
 | Stream Filters | Available | `FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `RunLengthDecode` |
 | Byte-Preserving Incremental Save | Available | Appends dirty/new objects with `/Prev` XRef; auto-falls back to full rewrite if XRef is damaged |
 | Fake-Redaction Security Auditor | Available | Detects opaque dark rectangles painted over surviving text runs |
 | Content-Stream Text Redaction | Available | Regex excision with `ToUnicode`/CID decoding, CTM-aware text tracking, and metadata scrubbing (does not OCR scanned images) |
 | Merge, Extract & Stamping | Available | Preserves bookmarks (`/Outlines`), `/Link` targets, OCG layers, attachments, AcroForms (with field collision namespacing); watermarks & Bates stamps |
 | AcroForms | Available | List fields, fill text/choice/checkbox values, optional flattening |
-| Encryption & Decryption | Available | Decrypts RC4-40/128, AES-128, AES-256; encrypts AES-128 and RC4-128 (AES-256 writing planned for v0.9) |
-| Digital Signatures (CMS/PKCS#7) | Available | Prepare `/ByteRange`, local PFX signing, external signature embedding, and cryptographic verification |
+| Encryption & Decryption | Available | Decrypts RC4-40/128, AES-128, AES-256 (R5 & R6); encrypts AES-256 Revision 6 (ISO 32000-2 Algorithm 2.B + `/Perms`), AES-128, and RC4-128 |
+| Digital Signatures (CMS / PAdES-LTV) | Available | Prepare `/ByteRange`, local PFX signing, external CMS embedding, RFC 3161 timestamps (`PAdES-B-T` & `/DocTimeStamp`), incremental `/DSS` + `/VRI` LTV (`PAdES-B-LT`/`B-LTA`), and verification |
 | PDF/A-2b Compliance | Available | `OutputIntent` with sRGB ICC profile, XMP metadata, built-in validator, and `veraPDF` CI checks |
 | Declarative Layout (`compose`) | Available | Fluent C# API and JSON `DocumentSpec` compiler with auto-paginating tables and repeating headers |
 | CLI & Sandboxed MCP Server | Available | Single-binary NativeAOT CLI, `--root` path sandbox, `--script` batch runner, `--mcp --compact` stdio server |
@@ -110,6 +110,8 @@ Open `http://localhost:8080` to test the Fake-Redaction Leak Specimen, Security 
 
 ## Documentation & Project Info
 
+- [ISO 32000-2 Conformance Map](docs/conformance/iso-32000-2.md) — CI-enforced clause-by-clause conformance table (every `Done` row verified against real xUnit tests)
+- [Performance Benchmarks](docs/benchmarks.md) — reproducible head-to-head latency & allocation benchmarks vs. Broadside, PdfPig, and PDFsharp (wins and losses included)
 - [Changelog](CHANGELOG.md) — release history and breaking/deprecated changes
 - [Roadmap](ROADMAP.md) — planned milestones toward `1.0.0` and explicit non-goals
 - [Security Policy](SECURITY.md) — vulnerability reporting and threat model (hostile PDFs, redaction boundaries, `--root` sandbox)

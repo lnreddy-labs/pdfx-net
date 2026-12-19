@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **ISO 32000-2 AES-256 Revision 6 Encryption (`PdfSecurityHandler`):** Full Algorithm 2.B hardened password hash, V=5/R=6 `AESV3` encryption writing & reading (user + owner passwords), AES-256-ECB `/Perms` integrity validation, `/EncryptMetadata` toggle, and CLI/MCP `encrypt`/`unlock` support.
+- **PAdES-LTV & RFC 3161 Timestamps (`PdfTimestampAuthority`, `PdfLtvStore`, `PdfLocalSigner`, `PdfSignatureVerifier`):** Pure ASN.1 DER RFC 3161 `TimeStampReq`/`TimeStampResp`/`TSTInfo` support, HTTP TSA client & local TSA signer, embedded `id-aa-signatureTimeStampToken` (`PAdES-B-T`), incremental `/DSS` + `/VRI` validation store (`PAdES-B-LT`), incremental `/DocTimeStamp` (`ETSI.RFC3161`, `PAdES-B-LTA`), and full verifier reporting.
+- **Compressed Object Streams & XRef Streams Writing (`PdfObjectStreamWriter`, `PdfWriter`):** Opt-in `UseObjectStreams` and `UseXRefStream` save modes writing ISO 32000-2 §7.5.7 `/Type /ObjStm` chunks and §7.5.8 `/Type /XRef` streams (PNG Up Predictor 12 + `FlateDecode`) with automatic PDF 1.5+ header version upgrade.
+- **CI-Enforced ISO 32000-2 Conformance Map:** Added `docs/conformance/iso-32000-2.md` (159 clauses across ISO 32000-2 §7–§14, Annexes, and ISO 19005-2) enforced on every `dotnet test` run by `ConformanceMapTests`.
+- **Reproducible Performance Benchmark Suite:** Added `benchmarks/PdfX.Benchmarks` and published `docs/benchmarks.md` comparing PdfX head-to-head against Broadside `1.1.0-rc.2`, PdfPig `0.1.16`, and PDFsharp `6.2.4`.
+
 ## [0.8.0-preview.1] - 2026-12-17
 
 ### Added

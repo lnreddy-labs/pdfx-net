@@ -17,12 +17,13 @@ This roadmap outlines the planned evolution of PdfX toward a stable `1.0.0` rele
 - Real-world PDF compatibility corpus, SharpFuzz harness, and corpus CI.
 - Tag-triggered release pipeline for NuGet, npm (`@pdfx/wasm` with provenance), and NativeAOT CLI binaries with `SHA256SUMS`.
 
-## `v0.9.0-preview.1` (Planned)
-- **AES-256 Encryption Writing (Revision 6):** Full ISO 32000-2 encryption output in addition to decryption.
-- **Compressed Object Streams (`/ObjStm`) & XRef Streams Writing:** Smaller output files when rewriting large documents.
-- **Long-Term Validation (PAdES-LTV):** Document Security Store (`/DSS`) and RFC 3161 timestamp embedding for signatures.
-- **Richer Layout Primitives:** Vector paths, SVG subset import, multi-column flow, and page-number expressions in `PdfX.Layout`.
-- **Expanded Redaction Coverage:** Annotation, form-field value, and outline/bookmark scrubbing options.
+## `v0.9.0-preview.1` (In Progress on `main`)
+- **AES-256 Encryption Writing & Reading (Revision 6):** Completed — full ISO 32000-2 Algorithm 2.B, `/U`, `/UE`, `/O`, `/OE`, `/Perms` verification, and `AESV3` writing + user/owner password unlock.
+- **Compressed Object Streams (`/ObjStm`) & XRef Streams Writing:** Completed — PDF 1.5+ `/Type /ObjStm` + `/Type /XRef` (PNG Up Predictor 12 + `FlateDecode`) serialization with strict §7.5.7 exclusion rules.
+- **Long-Term Validation (PAdES-LTV) & RFC 3161 Timestamps:** Completed — Document Security Store (`/DSS` + `/VRI`), RFC 3161 `TimeStampReq`/`TimeStampResp`/`TSTInfo`, embedded `id-aa-signatureTimeStampToken` (`PAdES-B-T`), and incremental `/DocTimeStamp` (`ETSI.RFC3161`, `PAdES-B-LTA`).
+- **CI-Enforced ISO 32000-2 Conformance Map & Benchmarks:** Completed — `docs/conformance/iso-32000-2.md` verified by `ConformanceMapTests` and reproducible `benchmarks/PdfX.Benchmarks` suite (`docs/benchmarks.md`).
+- **Richer Layout Primitives:** Planned — vector paths, SVG subset import, multi-column flow, and page-number expressions in `PdfX.Layout`.
+- **Expanded Redaction Coverage:** Planned — annotation, form-field value, and outline/bookmark scrubbing options.
 
 ## `v1.0.0` (General Availability)
 - Public API freeze and SemVer stability guarantees for `PdfX.Core` and `PdfX.Layout`.
