@@ -103,8 +103,18 @@ public sealed class PdfDocument : IDisposable
         int maxId = 0;
         foreach (var kv in parsed.Objects)
         {
-            doc.Objects[kv.Key] = kv.Value;
             if (kv.Key > maxId) maxId = kv.Key;
+            if (kv.Value is PdfStream stm)
+            {
+                string? stmType = stm.Dictionary.GetName("Type");
+                if (stmType is "XRef" or "ObjStm")
+                    continue;
+            }
+            doc.Objects[kv.Key] = kv.Value;
+        }
+        foreach (int xrefId in parsed.XRef.Keys)
+        {
+            if (xrefId > maxId) maxId = xrefId;
         }
         doc._nextObjectId = maxId + 1;
         return doc;

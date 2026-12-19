@@ -40,6 +40,24 @@ public sealed class PdfSaveOptions
     /// Optional explicit file identifier bytes (written as both elements of trailer <c>/ID</c> when provided).
     /// </summary>
     public byte[]? FileId { get; set; }
+
+    /// <summary>
+    /// When true, packs eligible indirect objects into compressed <c>/Type /ObjStm</c> streams
+    /// and writes a PDF 1.5+ <c>/Type /XRef</c> cross-reference stream (auto-enabling <see cref="UseXRefStream"/>).
+    /// </summary>
+    public bool UseObjectStreams { get; set; } = false;
+
+    /// <summary>
+    /// When true, writes a PDF 1.5+ <c>/Type /XRef</c> cross-reference stream instead of a classic
+    /// ASCII <c>xref</c> table and <c>trailer</c> dictionary.
+    /// </summary>
+    public bool UseXRefStream { get; set; } = false;
+
+    /// <summary>
+    /// Maximum number of indirect objects packed into each <c>/Type /ObjStm</c> stream when
+    /// <see cref="UseObjectStreams"/> is enabled.
+    /// </summary>
+    public int MaxObjectsPerObjectStream { get; set; } = 100;
 }
 
 /// <summary>
@@ -60,16 +78,28 @@ public sealed class PdfWriter
     {
         options ??= new PdfSaveOptions();
 
+        bool useObjectStreams = options.UseObjectStreams;
+        bool useXRefStream = options.UseXRefStream || useObjectStreams;
+        string effectiveVersion = useXRefStream
+            ? PdfObjectStreamWriter.EnsureMinimumPdf15Version(options.Version)
+            : options.Version;
+
         HashSet<int> liveIds = options.GarbageCollectUnusedObjects
             ? CollectReachable(objects, trailer)
             : new HashSet<int>(objects.Keys);
 
-        var sortedIds = liveIds.OrderBy(x => x).ToList();
+        var sortedIds = liveIds.Where(id => id > 0).OrderBy(x => x).ToList();
         int maxId = sortedIds.Count > 0 ? sortedIds[^1] : 0;
 
-        WriteAscii($"%PDF-{options.Version}\n");
+        WriteAscii($"%PDF-{effectiveVersion}\n");
         if (options.WriteBinaryHeaderComment)
             WriteBytes(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
+
+        if (useXRefStream)
+        {
+            WriteDocumentWithXRefStream(objects, trailer, options, effectiveVersion, sortedIds, maxId, useObjectStreams);
+            return;
+        }
 
         var offsets = new Dictionary<int, long>(sortedIds.Count);
         foreach (int id in sortedIds)
@@ -96,26 +126,100 @@ public sealed class PdfWriter
 
         var cleanTrailer = (PdfDictionary)trailer.DeepClone();
         cleanTrailer.SetInt("Size", maxId + 1);
+        RemoveXRefStreamKeys(cleanTrailer);
         cleanTrailer.Remove("Prev");
         cleanTrailer.Remove("XRefStm");
 
-        if (options.FileId is { Length: > 0 })
-        {
-            cleanTrailer["ID"] = new PdfArray(
-                new PdfString(options.FileId.ToArray(), isHex: true),
-                new PdfString(options.FileId.ToArray(), isHex: true));
-        }
-        else if (options.EnsureFileId && !HasValidFileId(cleanTrailer))
-        {
-            byte[] idBytes = ComputeDeterministicFileId(options.Version, maxId, xrefOffset, sortedIds.Count);
-            cleanTrailer["ID"] = new PdfArray(
-                new PdfString(idBytes, isHex: true),
-                new PdfString(idBytes.ToArray(), isHex: true));
-        }
+        ApplyFileId(cleanTrailer, options, effectiveVersion, maxId, xrefOffset, sortedIds.Count);
 
         WriteAscii("trailer\n");
         WriteObject(cleanTrailer);
         WriteAscii($"\nstartxref\n{xrefOffset}\n%%EOF\n");
+    }
+
+    private void WriteDocumentWithXRefStream(
+        IReadOnlyDictionary<int, PdfObject> objects,
+        PdfDictionary trailer,
+        PdfSaveOptions options,
+        string effectiveVersion,
+        List<int> sortedIds,
+        int maxLiveId,
+        bool useObjectStreams)
+    {
+        int? encryptObjId = trailer["Encrypt"] is PdfIndirectRef encRef ? encRef.ObjectNumber : null;
+        HashSet<int>? indirectLengthIds = useObjectStreams ? CollectIndirectStreamLengthIds(objects, sortedIds) : null;
+
+        var uncompressed = new List<(int ObjectNumber, PdfObject Object)>(sortedIds.Count);
+        var compressed = new List<(int ObjectNumber, PdfObject Object)>(useObjectStreams ? sortedIds.Count : 0);
+
+        foreach (int id in sortedIds)
+        {
+            if (!objects.TryGetValue(id, out var obj)) continue;
+
+            if (useObjectStreams && PdfObjectStreamWriter.IsEligibleForObjectStream(id, 0, obj, encryptObjId, indirectLengthIds))
+                compressed.Add((id, obj));
+            else
+                uncompressed.Add((id, obj));
+        }
+
+        var xrefEntries = new Dictionary<int, XRefEntry>(sortedIds.Count + 8);
+
+        foreach (var (id, obj) in uncompressed)
+        {
+            long offset = _bytesWritten;
+            xrefEntries[id] = new XRefEntry(1, offset, 0);
+            WriteAscii($"{id} 0 obj\n");
+            WriteObject(obj);
+            WriteAscii("\nendobj\n");
+        }
+
+        int nextSyntheticId = maxLiveId + 1;
+
+        if (compressed.Count > 0)
+        {
+            int maxPerStream = Math.Max(1, options.MaxObjectsPerObjectStream);
+            for (int start = 0; start < compressed.Count; start += maxPerStream)
+            {
+                int count = Math.Min(maxPerStream, compressed.Count - start);
+                var chunk = compressed.GetRange(start, count);
+                int objStmId = nextSyntheticId++;
+
+                var objStm = PdfObjectStreamWriter.BuildObjectStream(chunk, options.CompressStreams);
+                long stmOffset = _bytesWritten;
+                xrefEntries[objStmId] = new XRefEntry(1, stmOffset, 0);
+
+                WriteAscii($"{objStmId} 0 obj\n");
+                WriteObject(objStm);
+                WriteAscii("\nendobj\n");
+
+                for (int idx = 0; idx < chunk.Count; idx++)
+                    xrefEntries[chunk[idx].ObjectNumber] = new XRefEntry(2, objStmId, idx);
+            }
+        }
+
+        int xrefObjId = nextSyntheticId++;
+        long xrefOffset = _bytesWritten;
+
+        var trailerEntries = new PdfDictionary();
+        foreach (string key in new[] { "Root", "Info", "ID", "Encrypt" })
+        {
+            var val = trailer[key];
+            if (val is not null)
+                trailerEntries[key] = val.DeepClone();
+        }
+        ApplyFileId(trailerEntries, options, effectiveVersion, xrefObjId, xrefOffset, sortedIds.Count);
+
+        var xrefStream = PdfObjectStreamWriter.BuildXRefStream(
+            xrefObjId,
+            xrefOffset,
+            xrefEntries,
+            trailerEntries,
+            options.CompressStreams);
+
+        WriteAscii($"{xrefObjId} 0 obj\n");
+        WriteObject(xrefStream);
+        WriteAscii("\nendobj\n");
+        WriteAscii($"startxref\n{xrefOffset}\n%%EOF\n");
     }
 
     /// <summary>
@@ -174,6 +278,7 @@ public sealed class PdfWriter
             (int)(trailer.GetInt("Size") ?? 1) - 1);
 
         var incTrailer = (PdfDictionary)trailer.DeepClone();
+        RemoveXRefStreamKeys(incTrailer);
         incTrailer.SetInt("Size", maxObjId + 1);
         incTrailer.SetInt("Prev", previousStartXRef);
         incTrailer.Remove("XRefStm");
@@ -183,7 +288,7 @@ public sealed class PdfWriter
         WriteAscii($"\nstartxref\n{newXrefOffset}\n%%EOF\n");
     }
 
-    private void WriteObject(PdfObject obj)
+    internal void WriteObject(PdfObject obj)
     {
         switch (obj)
         {
@@ -288,7 +393,7 @@ public sealed class PdfWriter
         _bytesWritten += count;
     }
 
-    private void WriteByte(byte b)
+    internal void WriteByte(byte b)
     {
         var span = _output.GetSpan(1);
         span[0] = b;
@@ -302,6 +407,57 @@ public sealed class PdfWriter
         bytes.CopyTo(span);
         _output.Advance(bytes.Length);
         _bytesWritten += bytes.Length;
+    }
+
+    private static void ApplyFileId(
+        PdfDictionary targetTrailer,
+        PdfSaveOptions options,
+        string version,
+        int maxId,
+        long xrefOffset,
+        int liveCount)
+    {
+        if (options.FileId is { Length: > 0 })
+        {
+            targetTrailer["ID"] = new PdfArray(
+                new PdfString(options.FileId.ToArray(), isHex: true),
+                new PdfString(options.FileId.ToArray(), isHex: true));
+        }
+        else if (options.EnsureFileId && !HasValidFileId(targetTrailer))
+        {
+            byte[] idBytes = ComputeDeterministicFileId(version, maxId, xrefOffset, liveCount);
+            targetTrailer["ID"] = new PdfArray(
+                new PdfString(idBytes, isHex: true),
+                new PdfString(idBytes.ToArray(), isHex: true));
+        }
+    }
+
+    private static void RemoveXRefStreamKeys(PdfDictionary dict)
+    {
+        dict.Remove("Type");
+        dict.Remove("W");
+        dict.Remove("Index");
+        dict.Remove("Filter");
+        dict.Remove("DecodeParms");
+        dict.Remove("Length");
+    }
+
+    private static HashSet<int>? CollectIndirectStreamLengthIds(
+        IReadOnlyDictionary<int, PdfObject> objects,
+        List<int> sortedIds)
+    {
+        HashSet<int>? result = null;
+        foreach (int id in sortedIds)
+        {
+            if (objects.TryGetValue(id, out var obj) &&
+                obj is PdfStream stm &&
+                stm.Dictionary["Length"] is PdfIndirectRef lenRef)
+            {
+                result ??= [];
+                result.Add(lenRef.ObjectNumber);
+            }
+        }
+        return result;
     }
 
     private static bool HasValidFileId(PdfDictionary trailer) =>
