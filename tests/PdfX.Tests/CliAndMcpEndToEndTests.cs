@@ -197,6 +197,9 @@ public sealed class CliAndMcpEndToEndTests : IDisposable
             // notifications/initialized produces no response -> 5 responses total
             Assert.Equal(5, responses.Count);
 
+            // initialize reports current assembly version dynamically
+            Assert.Equal("0.9.0-preview.1", responses[0]["result"]!["serverInfo"]!["version"]!.GetValue<string>());
+
             // tools/list in compact mode returns 3 core tools + tool_search + tool_call = 5
             var listTools = responses[1]["result"]!["tools"]!.AsArray();
             Assert.Equal(5, listTools.Count);
@@ -247,7 +250,7 @@ public sealed class CliAndMcpEndToEndTests : IDisposable
                 Console.SetError(swErr);
                 int code = Program.Main(["--version"]);
                 Assert.Equal(0, code);
-                Assert.Equal("0.8.0-preview.1", swOut.ToString().Trim());
+                Assert.Equal("0.9.0-preview.1", swOut.ToString().Trim());
             }
 
             // --help lists compose and signing verbs, hides deprecated render alias
@@ -259,7 +262,7 @@ public sealed class CliAndMcpEndToEndTests : IDisposable
                 int code = Program.Main(["--help"]);
                 Assert.Equal(0, code);
                 string help = swOut.ToString();
-                Assert.Contains("0.8.0-preview.1", help);
+                Assert.Contains("0.9.0-preview.1", help);
                 Assert.Contains("pdfx compose ", help);
                 Assert.Contains("pdfx sign ", help);
                 Assert.Contains("pdfx sign-embed ", help);

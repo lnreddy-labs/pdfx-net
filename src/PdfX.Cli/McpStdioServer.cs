@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -61,9 +62,21 @@ public sealed class McpStdioServer
         ["serverInfo"] = new JsonObject
         {
             ["name"] = "pdfx-mcp",
-            ["version"] = "0.7.0-preview.1"
+            ["version"] = GetServerVersion()
         }
     };
+
+    private static string GetServerVersion()
+    {
+        string? infoVersion = typeof(McpStdioServer).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+        if (string.IsNullOrWhiteSpace(infoVersion))
+            return "0.9.0-preview.1";
+
+        int plusIdx = infoVersion.IndexOf('+');
+        return plusIdx >= 0 ? infoVersion[..plusIdx] : infoVersion;
+    }
 
     private JsonObject HandleToolsList()
     {
