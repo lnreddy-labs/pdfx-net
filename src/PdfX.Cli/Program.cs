@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -107,16 +108,51 @@ public static class Program
                         ["incremental"] = !args.Contains("--full-rewrite")
                     }));
                     return 0;
+                case "optimize":
+                {
+                    bool hasObjStm = args.Contains("--objstm");
+                    bool hasXRefOnly = args.Contains("--xref-stream") && !hasObjStm;
+                    bool useObjectStreams = !args.Contains("--no-objstm") && !hasXRefOnly;
+                    bool useXRefStream = args.Contains("--xref-stream") || useObjectStreams || !args.Contains("--no-xref-stream");
+                    var optArgs = new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1),
+                        ["output"] = RequireArg(args, 2),
+                        ["useObjectStreams"] = useObjectStreams,
+                        ["useXRefStream"] = useXRefStream,
+                        ["garbageCollect"] = !args.Contains("--no-gc")
+                    };
+                    string? maxObjStmStr = GetFlagValue(args, "--max-objstm");
+                    if (maxObjStmStr is not null)
+                    {
+                        if (!int.TryParse(maxObjStmStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxObjStm) || maxObjStm < 1)
+                            throw new ArgumentException($"Invalid --max-objstm value '{maxObjStmStr}'. Expected a positive integer.");
+                        optArgs["maxObjectsPerObjectStream"] = maxObjStm;
+                    }
+                    Console.WriteLine(dispatcher.Execute("pdf_optimize", optArgs));
+                    return 0;
+                }
                 case "sign":
-                    Console.WriteLine(dispatcher.Execute("pdf_sign", new JsonObject
+                {
+                    var signArgs = new JsonObject
                     {
                         ["input"] = RequireArg(args, 1),
                         ["pfx"] = RequireFlag(args, "--pfx"),
                         ["passwordEnv"] = GetFlagValue(args, "--password-env"),
                         ["field"] = GetFlagValue(args, "--field"),
                         ["output"] = RequireArg(args, 2)
-                    }));
+                    };
+                    string? subFilter = GetFlagValue(args, "--sub-filter");
+                    if (subFilter is not null) signArgs["subFilter"] = subFilter;
+                    string? signer = GetFlagValue(args, "--signer");
+                    if (signer is not null) signArgs["signer"] = signer;
+                    string? reason = GetFlagValue(args, "--reason");
+                    if (reason is not null) signArgs["reason"] = reason;
+                    string? location = GetFlagValue(args, "--location");
+                    if (location is not null) signArgs["location"] = location;
+                    Console.WriteLine(dispatcher.Execute("pdf_sign", signArgs));
                     return 0;
+                }
                 case "sign-embed":
                     Console.WriteLine(dispatcher.Execute("pdf_sign_embed", new JsonObject
                     {
@@ -137,24 +173,44 @@ public static class Program
                     {
                         ["input"] = RequireArg(args, 1),
                         ["output"] = RequireArg(args, 2),
-                        ["userPassword"] = RequireFlag(args, "--user-password"),
                         ["encryptMetadata"] = !args.Contains("--no-encrypt-metadata")
                     };
-                    string? ownerPwd = GetFlagValue(args, "--owner-password");
-                    if (ownerPwd is not null) encArgs["ownerPassword"] = ownerPwd;
+                    string? userPassEnv = GetFlagValue(args, "--user-pass-env");
+                    string? userPass = GetFlagValue(args, "--user-pass") ?? GetFlagValue(args, "--user-password");
+                    if (!string.IsNullOrWhiteSpace(userPassEnv))
+                        encArgs["userPasswordEnv"] = userPassEnv;
+                    else if (userPass is not null)
+                        encArgs["userPassword"] = userPass;
+                    else
+                        throw new ArgumentException("Missing required user password: specify --user-pass-env <VAR> or --user-pass <PWD>.");
+
+                    string? ownerPassEnv = GetFlagValue(args, "--owner-pass-env");
+                    string? ownerPass = GetFlagValue(args, "--owner-pass") ?? GetFlagValue(args, "--owner-password");
+                    if (!string.IsNullOrWhiteSpace(ownerPassEnv))
+                        encArgs["ownerPasswordEnv"] = ownerPassEnv;
+                    else if (ownerPass is not null)
+                        encArgs["ownerPassword"] = ownerPass;
+
                     string? algorithm = GetFlagValue(args, "--algorithm");
                     if (algorithm is not null) encArgs["algorithm"] = algorithm;
                     Console.WriteLine(dispatcher.Execute("pdf_encrypt", encArgs));
                     return 0;
                 }
                 case "unlock":
-                    Console.WriteLine(dispatcher.Execute("pdf_unlock", new JsonObject
+                {
+                    var unlockArgs = new JsonObject
                     {
                         ["input"] = RequireArg(args, 1),
-                        ["output"] = RequireArg(args, 2),
-                        ["password"] = GetFlagValue(args, "--password") ?? ""
-                    }));
+                        ["output"] = RequireArg(args, 2)
+                    };
+                    string? pwdEnv = GetFlagValue(args, "--password-env");
+                    if (!string.IsNullOrWhiteSpace(pwdEnv))
+                        unlockArgs["passwordEnv"] = pwdEnv;
+                    else
+                        unlockArgs["password"] = GetFlagValue(args, "--password") ?? "";
+                    Console.WriteLine(dispatcher.Execute("pdf_unlock", unlockArgs));
                     return 0;
+                }
                 default:
                     Console.Error.WriteLine($"Unknown command '{cmd}'. Run `pdfx --help`.");
                     return 1;
@@ -202,12 +258,13 @@ public static class Program
           pdfx audit-redactions <file.pdf> [--root <dir>]
           pdfx redact <in.pdf> <out.pdf> <regex1> [regex2...] [--root <dir>]
           pdfx stamp <in.pdf> <out.pdf> [--watermark TEXT] [--bates PREFIX] [--full-rewrite] [--root <dir>]
+          pdfx optimize <in.pdf> <out.pdf> [--objstm] [--xref-stream] [--max-objstm N] [--root <dir>]
           pdfx compose <spec.json> <out.pdf> [--root <dir>]
-          pdfx sign <in.pdf> <out.pdf> --pfx <cert.pfx> [--password-env VAR] [--field NAME] [--root <dir>]
+          pdfx sign <in.pdf> <out.pdf> --pfx <cert.pfx> [--password-env VAR] [--sub-filter FILTER] [--field NAME] [--root <dir>]
           pdfx sign-embed <in.pdf> <signature.p7s> <out.pdf> [--root <dir>]
           pdfx verify-signatures <file.pdf> [--root <dir>]
-          pdfx encrypt <in.pdf> <out.pdf> --user-password PWD [--owner-password PWD] [--algorithm aes256|aes128|rc4] [--no-encrypt-metadata] [--root <dir>]
-          pdfx unlock <in.pdf> <out.pdf> [--password PWD] [--root <dir>]
+          pdfx encrypt <in.pdf> <out.pdf> (--user-pass-env VAR | --user-pass PWD) [--owner-pass-env VAR | --owner-pass PWD] [--algorithm aes256|aes128|rc4] [--no-encrypt-metadata] [--root <dir>]
+          pdfx unlock <in.pdf> <out.pdf> [--password-env VAR | --password PWD] [--root <dir>]
           pdfx schema
           pdfx --script <batch.json> [--root <dir>]
           pdfx --mcp [--compact] --root <dir>

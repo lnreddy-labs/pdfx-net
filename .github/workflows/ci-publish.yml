@@ -41,7 +41,13 @@ jobs:
         run: dotnet test tests/PdfX.Tests/PdfX.Tests.csproj -c Release
 
       - name: Build CLI & Run qpdf --check Smoke Verification
+        shell: bash
+        env:
+          PDFX_TEST_USER_PASS: "user-r6-secret"
+          PDFX_TEST_OWNER_PASS: "owner-r6-secret"
+          PDFX_TEST_PFX_PASS: "pfx-ci-ephemeral-secret"
         run: |
+          set -euo pipefail
           dotnet build src/PdfX.Cli/PdfX.Cli.csproj -c Release
           mkdir -p artifacts/qpdf-smoke
           cat << 'EOF' > artifacts/qpdf-smoke/spec.json
@@ -61,6 +67,43 @@ jobs:
           qpdf --check artifacts/qpdf-smoke/generated.pdf
           qpdf --check artifacts/qpdf-smoke/incremental.pdf
           qpdf --check artifacts/qpdf-smoke/redacted.pdf
+
+          # 1. Compressed /ObjStm + /Type /XRef Oracle (ISO 32000-1 §7.5.7 & §7.5.8)
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- optimize generated.pdf objstm.pdf --objstm --root artifacts/qpdf-smoke
+          qpdf --check artifacts/qpdf-smoke/objstm.pdf
+          OBJSTM_HEADER="$(head -c 8 artifacts/qpdf-smoke/objstm.pdf)"
+          echo "objstm header: ${OBJSTM_HEADER}"
+          grep -Eq '^%PDF-(1\.[5-9]|2\.[0-9])' <<< "${OBJSTM_HEADER}"
+          grep -aFq '/Type /XRef' artifacts/qpdf-smoke/objstm.pdf
+          grep -aFq '/ObjStm' artifacts/qpdf-smoke/objstm.pdf
+
+          # 2. AES-256 Revision 6 (ISO 32000-2 Algorithm 2.B + /Perms) Oracle
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- encrypt generated.pdf encrypted-aes256.pdf --algorithm aes256 --user-pass-env PDFX_TEST_USER_PASS --owner-pass-env PDFX_TEST_OWNER_PASS --root artifacts/qpdf-smoke
+          qpdf --password="${PDFX_TEST_USER_PASS}" --check artifacts/qpdf-smoke/encrypted-aes256.pdf
+          qpdf --password="${PDFX_TEST_OWNER_PASS}" --check artifacts/qpdf-smoke/encrypted-aes256.pdf
+          ENC_INFO="$(qpdf --password="${PDFX_TEST_USER_PASS}" --show-encryption artifacts/qpdf-smoke/encrypted-aes256.pdf)"
+          echo "${ENC_INFO}"
+          grep -Fq 'R = 6' <<< "${ENC_INFO}"
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- unlock encrypted-aes256.pdf unlocked-aes256.pdf --password-env PDFX_TEST_USER_PASS --root artifacts/qpdf-smoke
+          qpdf --check artifacts/qpdf-smoke/unlocked-aes256.pdf
+
+          # 3. Digital Signature (CAdES / PAdES-B-B) Oracle
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout artifacts/qpdf-smoke/test-signer.key \
+            -out artifacts/qpdf-smoke/test-signer.crt \
+            -days 1 \
+            -subj "/CN=PdfX CI Oracle Signer/O=PdfX"
+          openssl pkcs12 -export \
+            -inkey artifacts/qpdf-smoke/test-signer.key \
+            -in artifacts/qpdf-smoke/test-signer.crt \
+            -out artifacts/qpdf-smoke/test-signer.pfx \
+            -passout env:PDFX_TEST_PFX_PASS
+          dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- sign generated.pdf signed.pdf --pfx test-signer.pfx --password-env PDFX_TEST_PFX_PASS --sub-filter ETSI.CAdES.detached --root artifacts/qpdf-smoke
+          VERIFY_JSON="$(dotnet run --project src/PdfX.Cli/PdfX.Cli.csproj -c Release -- verify-signatures signed.pdf --root artifacts/qpdf-smoke)"
+          echo "${VERIFY_JSON}"
+          grep -Fq '"allValid": true' <<< "${VERIFY_JSON}"
+          grep -Fq '"padesLevel": "PAdES-B-B"' <<< "${VERIFY_JSON}"
+          qpdf --check artifacts/qpdf-smoke/signed.pdf
 
       - name: Pack NuGet Libraries
         run: |
