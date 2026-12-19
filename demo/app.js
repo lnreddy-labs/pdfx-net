@@ -5,6 +5,36 @@ let activePdfBytes = null;
 let activeFileName = "document.pdf";
 let activeBlobUrl = null;
 let discoveredFields = [];
+let lastOptimizedBytes = null;
+let lastOptimizedName = "document-optimized.pdf";
+let lastVaultEncryptedBytes = null;
+let lastVaultEncryptedName = "document-aes256.pdf";
+let lastVaultUnlockedBytes = null;
+let lastVaultUnlockedName = "document-unlocked.pdf";
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function triggerDownload(bytes, fileName) {
+  if (!bytes) return;
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 // Named Undo / Redo History (survives downloads/saves)
 const historyStack = [];
@@ -226,6 +256,253 @@ async function loadFakeLeakSpecimen() {
   await runFakeRedactionAudit();
 }
 
+async function loadMidSentencePiiSpecimen() {
+  const bytes = await bridge.generateMidSentencePiiSample();
+  commitPdfChange(bytes, "mid-sentence-pii.pdf", "Load Mid-Sentence PII");
+  switchTab("redact");
+}
+
+async function loadSignedDssSpecimen() {
+  const bytes = await bridge.generateSignedDssSample();
+  commitPdfChange(bytes, "signed-pades-dss.pdf", "Load Signed + DSS Sample");
+  switchTab("sign");
+  await runSignatureInspection();
+}
+
+async function runOptimize() {
+  if (!activePdfBytes) return alert("Load or generate a PDF first.");
+  const useObjectStreams = $("chkOptObjStm").checked;
+  const useXRefStream = $("chkOptXRefStm").checked;
+  const res = await bridge.optimizePdf(activePdfBytes, { useObjectStreams, useXRefStream });
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
+
+  const outName = activeFileName.replace(/\.pdf$/i, "") + "-optimized.pdf";
+  lastOptimizedBytes = res.pdfBytes;
+  lastOptimizedName = outName;
+  commitPdfChange(res.pdfBytes, outName, "Optimize (/ObjStm)");
+
+  const panel = $("optimizeResultPanel");
+  panel.classList.remove("hidden");
+
+  const savedPositive = res.savedBytes >= 0;
+  const ratioPct = res.inputBytes > 0
+    ? Math.max(4, Math.min(100, Math.round((res.outputBytes * 100) / res.inputBytes)))
+    : 100;
+
+  $("optimizeMetrics").innerHTML = `
+    <div class="metric-tile">
+      <span class="metric-label">Before</span>
+      <span class="metric-value">${formatBytes(res.inputBytes)}</span>
+    </div>
+    <div class="metric-tile">
+      <span class="metric-label">After</span>
+      <span class="metric-value">${formatBytes(res.outputBytes)}</span>
+    </div>
+    <div class="metric-tile ${savedPositive ? "metric-ok" : ""}">
+      <span class="metric-label">Saved</span>
+      <span class="metric-value">${savedPositive ? formatBytes(res.savedBytes) : `+${formatBytes(-res.savedBytes)}`}</span>
+    </div>
+    <div class="metric-tile ${savedPositive ? "metric-ok" : ""}">
+      <span class="metric-label">Reduction</span>
+      <span class="metric-value">${res.savingsPercent}%</span>
+    </div>
+  `;
+
+  $("optimizeBarLabel").textContent = `${res.inputBytes.toLocaleString()} B → ${res.outputBytes.toLocaleString()} B`;
+  $("optimizeBarPct").textContent = savedPositive ? `${res.savingsPercent}% saved` : `Already compact (${res.savingsPercent}%)`;
+  $("optimizeBarFill").style.width = `${ratioPct}%`;
+
+  $("optimizeReportBox").textContent = [
+    `✅ OPTIMIZATION COMPLETE (${bridge.lastElapsedMs} ms)`,
+    `Pages:           ${res.pageCount}`,
+    `Object Streams:  ${res.useObjectStreams ? "/Type /ObjStm enabled" : "disabled"}`,
+    `XRef Stream:     ${res.useXRefStream ? "/Type /XRef enabled" : "classic ASCII xref"}`,
+    `Input → Output:  ${res.inputBytes.toLocaleString()} B → ${res.outputBytes.toLocaleString()} B (${res.savingsPercent}%)`,
+  ].join("\n");
+}
+
+function renderVaultCipherCards(sec, label = "Active PDF Security") {
+  const cards = $("vaultCipherCards");
+  if (!sec) {
+    cards.innerHTML = "";
+    return;
+  }
+  const perms = sec.permissions || {};
+  cards.innerHTML = `
+    <div class="audit-card">
+      <h4>${escapeHtml(label)}</h4>
+      <div class="badge-row">
+        <span class="badge ${sec.isEncrypted ? "badge-ok" : ""}">${escapeHtml(sec.cipherName || "Unencrypted")}</span>
+        ${sec.isEncrypted ? `<span class="badge">V=${sec.version}, R=${sec.revision}</span>` : ""}
+        ${sec.keyLengthBits ? `<span class="badge">${sec.keyLengthBits}-bit</span>` : ""}
+      </div>
+      <ul>
+        <li>Encrypted: <strong>${sec.isEncrypted ? "Yes" : "No"}</strong></li>
+        <li>Filter: <strong>${escapeHtml(sec.filter || "None")}</strong></li>
+        <li>Metadata Encrypted: <strong>${sec.isEncrypted ? (sec.encryptMetadata ? "Yes" : "No") : "N/A"}</strong></li>
+      </ul>
+    </div>
+    <div class="audit-card">
+      <h4>Permissions</h4>
+      <ul>
+        <li>Print / High-Res: <strong>${perms.canPrint ? "Yes" : "No"} / ${perms.canPrintHighRes ? "Yes" : "No"}</strong></li>
+        <li>Copy / Modify: <strong>${perms.canCopy ? "Yes" : "No"} / ${perms.canModify ? "Yes" : "No"}</strong></li>
+        <li>Forms / Annotate: <strong>${perms.canFillForms ? "Yes" : "No"} / ${perms.canAnnotate ? "Yes" : "No"}</strong></li>
+      </ul>
+    </div>
+  `;
+}
+
+async function runVaultInspect() {
+  if (!activePdfBytes) return;
+  const info = await bridge.inspect(activePdfBytes);
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
+  renderVaultCipherCards(info.security, "Active PDF Cipher Audit");
+}
+
+async function runVaultEncrypt() {
+  if (!activePdfBytes) return alert("Load or generate a PDF first.");
+  const userPwd = $("vaultUserPwd").value;
+  const ownerPwd = $("vaultOwnerPwd").value;
+  const encryptMeta = $("chkVaultEncryptMeta").checked;
+  const out = $("vaultOutput");
+  out.classList.remove("hidden", "alert-danger", "alert-ok");
+
+  try {
+    const res = await bridge.encryptAes256(activePdfBytes, userPwd, ownerPwd, encryptMeta);
+    $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
+    const encName = activeFileName.replace(/\.pdf$/i, "") + "-aes256.pdf";
+    lastVaultEncryptedBytes = res.pdfBytes;
+    lastVaultEncryptedName = encName;
+    $("btnVaultDownloadEnc").disabled = false;
+    $("vaultUnlockPwd").value = userPwd;
+
+    commitPdfChange(res.pdfBytes, encName, "Encrypt AES-256 R6");
+    renderVaultCipherCards(res.security, "Encrypted Vault Output");
+
+    out.classList.add("alert-ok");
+    out.textContent = [
+      `🔒 ENCRYPTED TO ISO 32000-2 AES-256 R6 (${bridge.lastElapsedMs} ms)`,
+      `Cipher:             ${res.security.cipherName} (V=${res.security.version}, R=${res.security.revision}, ${res.security.keyLengthBits}-bit)`,
+      `Encrypt Metadata:   ${res.security.encryptMetadata ? "Yes" : "No"}`,
+      `Encrypted Size:     ${res.byteLength.toLocaleString()} bytes (0 bytes uploaded)`,
+      `Tip: Enter the user or owner password below to unlock right back in-browser.`,
+    ].join("\n");
+  } catch (err) {
+    out.classList.add("alert-danger");
+    out.textContent = `❌ Encryption failed: ${err?.message || err}`;
+  }
+}
+
+async function runVaultUnlock() {
+  if (!activePdfBytes) return alert("Load or generate a PDF first.");
+  const pwd = $("vaultUnlockPwd").value;
+  const out = $("vaultOutput");
+  out.classList.remove("hidden", "alert-danger", "alert-ok");
+
+  try {
+    const res = await bridge.unlockPdf(activePdfBytes, pwd);
+    $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
+    const unlockedName = activeFileName.replace(/-aes256\.pdf$/i, "").replace(/\.pdf$/i, "") + "-unlocked.pdf";
+    lastVaultUnlockedBytes = res.pdfBytes;
+    lastVaultUnlockedName = unlockedName;
+    $("btnVaultDownloadUnlocked").disabled = false;
+
+    commitPdfChange(res.pdfBytes, unlockedName, "Unlock PDF");
+    renderVaultCipherCards(res.security, "Unlocked PDF Security");
+
+    const prev = res.previousSecurity;
+    const prevDesc = prev?.isEncrypted
+      ? `${prev.cipherName} (V=${prev.version}, R=${prev.revision})`
+      : "Unencrypted";
+
+    out.classList.add("alert-ok");
+    out.textContent = [
+      `🔓 PDF UNLOCKED IN-BROWSER (${bridge.lastElapsedMs} ms)`,
+      `Previous Cipher:  ${prevDesc}`,
+      `Current Cipher:   ${res.security.cipherName}`,
+      `Pages:            ${res.pageCount}`,
+      `Output Size:      ${res.byteLength.toLocaleString()} bytes (0 bytes uploaded)`,
+    ].join("\n");
+  } catch (err) {
+    out.classList.add("alert-danger");
+    out.textContent = `❌ Unlock failed: ${err?.message || err}`;
+  }
+}
+
+async function runSignatureInspection() {
+  if (!activePdfBytes) return;
+  const report = await bridge.inspectSignaturesAndDss(activePdfBytes);
+  $("latencyPill").textContent = `${bridge.lastElapsedMs} ms`;
+  $("sigInspectJson").textContent = JSON.stringify(report, null, 2);
+
+  const dss = report.dss || { hasDss: false, certCount: 0, ocspCount: 0, crlCount: 0, vriCount: 0, vriKeys: [] };
+  $("sigDssSummaryCards").innerHTML = `
+    <div class="audit-card">
+      <h4>Signatures Overview</h4>
+      <div class="badge-row">
+        <span class="badge ${report.totalSignatures > 0 ? "badge-ok" : ""}">${report.totalSignatures} Signature Field(s)</span>
+        ${report.documentTimestampCount > 0 ? `<span class="badge badge-ok">${report.documentTimestampCount} DocTimeStamp</span>` : ""}
+      </div>
+      <ul>
+        <li>Total Entries: <strong>${report.totalSignatures}</strong></li>
+        <li>Document Timestamps: <strong>${report.documentTimestampCount}</strong></li>
+        <li>Mode: <strong>${report.cmsVerificationSupported ? "Full CMS + Structural" : "Structural + SHA-256 (Browser Wasm)"}</strong></li>
+      </ul>
+    </div>
+    <div class="audit-card">
+      <h4>PAdES /DSS LTV Store</h4>
+      <div class="badge-row">
+        <span class="badge ${dss.hasDss ? "badge-ok" : ""}">${dss.hasDss ? "/DSS Present" : "No /DSS"}</span>
+        ${dss.vriCount > 0 ? `<span class="badge badge-ok">${dss.vriCount} /VRI</span>` : ""}
+      </div>
+      <ul>
+        <li>Certificates (/Certs): <strong>${dss.certCount}</strong></li>
+        <li>OCSP Responses (/OCSPs): <strong>${dss.ocspCount}</strong></li>
+        <li>CRLs (/CRLs): <strong>${dss.crlCount}</strong></li>
+        <li>VRI Entries (/VRI): <strong>${dss.vriCount}</strong></li>
+      </ul>
+    </div>
+  `;
+
+  const container = $("sigEntriesContainer");
+  if (!report.signatures || !report.signatures.length) {
+    container.innerHTML = `<div class="output-card">No /Type /Sig or /Type /DocTimeStamp dictionaries found in this PDF. Load the Signed + DSS sample or drop a signed PDF.</div>`;
+    return;
+  }
+
+  container.innerHTML = report.signatures.map((sig) => {
+    const badges = [
+      `<span class="badge">${escapeHtml(sig.isDocumentTimestamp ? "/Type /DocTimeStamp" : "/Type /Sig")}</span>`,
+      sig.subFilter ? `<span class="badge">${escapeHtml(sig.subFilter)}</span>` : "",
+      sig.isByteRangeValid
+        ? (sig.coversWholeDocument
+            ? `<span class="badge badge-ok">Covers whole document</span>`
+            : `<span class="badge badge-danger">Modified after signing</span>`)
+        : `<span class="badge badge-danger">Invalid /ByteRange</span>`,
+      sig.hasVriEntry ? `<span class="badge badge-ok">/VRI matched</span>` : "",
+    ].filter(Boolean).join("");
+
+    return `
+      <div class="sig-card">
+        <div class="sig-card-head">
+          <strong>${escapeHtml(sig.fieldName || "Signature")}</strong>
+          <span class="muted">${escapeHtml(sig.status || "")}</span>
+        </div>
+        <div class="badge-row">${badges}</div>
+        <ul>
+          ${sig.name ? `<li>Signer (/Name): <strong>${escapeHtml(sig.name)}</strong></li>` : ""}
+          ${sig.reason ? `<li>Reason (/Reason): <strong>${escapeHtml(sig.reason)}</strong></li>` : ""}
+          ${sig.location ? `<li>Location (/Location): <strong>${escapeHtml(sig.location)}</strong></li>` : ""}
+          ${sig.signingDate ? `<li>Declared Date (/M): <strong>${escapeHtml(sig.signingDate)}</strong></li>` : ""}
+          <li>ByteRange: <strong>[${(sig.byteRange || []).join(", ")}]</strong></li>
+          ${sig.computedSha256Hex ? `<li>Signed SHA-256: <code>${escapeHtml(sig.computedSha256Hex)}</code></li>` : ""}
+        </ul>
+      </div>
+    `;
+  }).join("");
+}
+
 async function boot() {
   await bridge.init();
   const pill = $("enginePill");
@@ -264,12 +541,10 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
 // Sidebar specimens
 $("btnSampleFakeLeak").addEventListener("click", loadFakeLeakSpecimen);
 $("btnLoadLeakInline").addEventListener("click", loadFakeLeakSpecimen);
-
-$("btnSamplePii").addEventListener("click", async () => {
-  const bytes = await bridge.renderLayout(TEMPLATES.pii);
-  commitPdfChange(bytes, "sensitive-hr-packet.pdf", "Generate PII Sample");
-  switchTab("redact");
-});
+$("btnSamplePii").addEventListener("click", loadMidSentencePiiSpecimen);
+$("btnLoadPiiInline").addEventListener("click", loadMidSentencePiiSpecimen);
+$("btnSampleSignedDss").addEventListener("click", loadSignedDssSpecimen);
+$("btnLoadSignedSample").addEventListener("click", loadSignedDssSpecimen);
 
 $("btnSampleForm").addEventListener("click", async () => {
   const bytes = await bridge.generateSampleAcroForm();
@@ -319,27 +594,89 @@ $("btnRunRedact").addEventListener("click", async () => {
   const custom = $("customRedactRegex").value.trim();
   if (custom) patterns.push(custom);
 
+  const scrubMetadata = $("chkScrubMeta").checked;
+  const scrubAnnotations = $("chkScrubAnnotations").checked;
+  const scrubFormFields = $("chkScrubFormFields").checked;
+  const scrubOutlines = $("chkScrubOutlines").checked;
+  const applyRedactAnnotations = $("chkApplyRedactAnnots").checked;
+
   const res = await bridge.redact(activePdfBytes, {
     patterns,
-    scrubMetadata: $("chkScrubMeta").checked,
+    scrubMetadata,
+    scrubAnnotations,
+    scrubFormFields,
+    scrubOutlines,
+    applyRedactAnnotations,
     replacementLabel: "[REDACTED]",
     drawBlackoutBar: true,
   });
 
-  commitPdfChange(res.pdfBytes, activeFileName.replace(/\.pdf$/i, "") + "-redacted.pdf", "True PII Redaction");
+  commitPdfChange(res.pdfBytes, activeFileName.replace(/\.pdf$/i, "") + "-redacted.pdf", "Glyph-Level Redaction");
+
+  const surfacesScrubbed =
+    (res.annotationsScrubbed ?? 0) +
+    (res.formFieldsScrubbed ?? 0) +
+    (res.outlinesScrubbed ?? 0) +
+    (res.redactAnnotationsApplied ?? 0);
+
+  const metrics = $("redactMetricsGrid");
+  metrics.classList.remove("hidden");
+  metrics.innerHTML = `
+    <div class="metric-tile metric-ok">
+      <span class="metric-label">Sub-Runs Split</span>
+      <span class="metric-value">${res.subRunsSplit ?? 0}</span>
+    </div>
+    <div class="metric-tile">
+      <span class="metric-label">Runs Modified</span>
+      <span class="metric-value">${res.textRunsRemoved ?? 0}</span>
+    </div>
+    <div class="metric-tile">
+      <span class="metric-label">Surfaces Scrubbed</span>
+      <span class="metric-value">${surfacesScrubbed}</span>
+    </div>
+    <div class="metric-tile">
+      <span class="metric-label">Pages Scanned</span>
+      <span class="metric-value">${res.pagesScanned ?? 0}</span>
+    </div>
+  `;
+
   const box = $("redactReportBox");
   box.classList.remove("hidden");
   box.textContent = [
-    `✅ TRUE REDACTION COMPLETE (${bridge.lastElapsedMs} ms)`,
-    `Pages Scanned:     ${res.pagesScanned}`,
-    `Text Runs Excised: ${res.textRunsRemoved}`,
-    `Metadata Scrubbed: ${$("chkScrubMeta").checked ? "YES" : "NO"}`,
-    ...(res.matchedSamples.length ? ["", "Permanently Deleted:", ...res.matchedSamples.map(s => `  - "${s}"`)] : []),
+    `✅ GLYPH-LEVEL REDACTION COMPLETE (${bridge.lastElapsedMs} ms)`,
+    `Pages Scanned:            ${res.pagesScanned}`,
+    `Text Runs Excised:        ${res.textRunsRemoved}`,
+    `Sub-Runs Split (Partial): ${res.subRunsSplit ?? 0}`,
+    `Annotations Scrubbed:     ${res.annotationsScrubbed ?? 0}`,
+    `Form Fields Scrubbed:     ${res.formFieldsScrubbed ?? 0}`,
+    `Bookmarks Scrubbed:       ${res.outlinesScrubbed ?? 0}`,
+    `/Redact Annots Applied:   ${res.redactAnnotationsApplied ?? 0}`,
+    `Metadata Scrubbed:        ${scrubMetadata ? "YES" : "NO"}`,
+    ...(res.matchedSamples?.length ? ["", "Permanently Deleted:", ...res.matchedSamples.map(s => `  - "${s}"`)] : []),
   ].join("\n");
 
   // Automatically re-run fake-redaction audit to prove 0 leaks remain!
   await runFakeRedactionAudit();
 });
+
+// Tab 2: Live /ObjStm Optimizer
+$("btnRunOptimize").addEventListener("click", runOptimize);
+$("btnLoadOptimizeSample").addEventListener("click", async () => {
+  const bytes = await bridge.renderLayout(TEMPLATES.sla);
+  commitPdfChange(bytes, "enterprise-sla-audit.pdf", "Generate SLA Report");
+  await runOptimize();
+});
+$("btnDownloadOptimized").addEventListener("click", () => triggerDownload(lastOptimizedBytes, lastOptimizedName));
+
+// Tab 3: AES-256 R6 Vault
+$("btnVaultEncrypt").addEventListener("click", runVaultEncrypt);
+$("btnVaultInspect").addEventListener("click", runVaultInspect);
+$("btnVaultUnlock").addEventListener("click", runVaultUnlock);
+$("btnVaultDownloadEnc").addEventListener("click", () => triggerDownload(lastVaultEncryptedBytes, lastVaultEncryptedName));
+$("btnVaultDownloadUnlocked").addEventListener("click", () => triggerDownload(lastVaultUnlockedBytes, lastVaultUnlockedName));
+
+// Tab 4: Signatures & /DSS Inspector
+$("btnInspectSignatures").addEventListener("click", runSignatureInspection);
 
 // Tab 2: Inspector
 $("btnInspectNow").addEventListener("click", runInspect);

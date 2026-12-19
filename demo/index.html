@@ -13,7 +13,7 @@
     <div class="brand">
       <span class="logo-mark" aria-hidden="true">PX</span>
       <span class="wordmark">PdfX Studio</span>
-      <span class="ver-tag">0.7</span>
+      <span class="ver-tag">v0.9.0-preview.1</span>
     </div>
 
     <div class="status">
@@ -34,20 +34,23 @@
       <nav class="sidebar-section" aria-label="Tools">
         <span class="section-label">Tools</span>
         <button class="nav-btn active" data-tab="redact">Redact &amp; audit</button>
+        <button class="nav-btn" data-tab="optimize">Optimize (/ObjStm)</button>
+        <button class="nav-btn" data-tab="vault">AES-256 Vault</button>
+        <button class="nav-btn" data-tab="sign">Signatures &amp; DSS</button>
         <button class="nav-btn" data-tab="inspect">Inspect</button>
         <button class="nav-btn" data-tab="layout">Layout</button>
         <button class="nav-btn" data-tab="merge">Merge &amp; organize</button>
         <button class="nav-btn" data-tab="stamp">Stamp</button>
         <button class="nav-btn" data-tab="forms">Forms</button>
-        <button class="nav-btn" data-tab="sign">Sign &amp; benchmark</button>
       </nav>
 
       <div class="sidebar-section">
         <span class="section-label">Samples</span>
         <button class="sample-btn" id="btnSampleFakeLeak">Fake-redacted PDF</button>
-        <button class="sample-btn" id="btnSamplePii">PII document</button>
-        <button class="sample-btn" id="btnSampleForm">Form PDF</button>
+        <button class="sample-btn" id="btnSamplePii">Mid-sentence PII</button>
+        <button class="sample-btn" id="btnSampleSignedDss">Signed + DSS PDF</button>
         <button class="sample-btn" id="btnSampleReport">Multi-page report</button>
+        <button class="sample-btn" id="btnSampleForm">Form PDF</button>
       </div>
 
       <div class="sidebar-footer">
@@ -68,26 +71,33 @@
         <div class="tab-pane active" id="tab-redact">
           <div class="pane-head">
             <h2>Redact &amp; audit</h2>
-            <p>Find text hidden under black boxes, then permanently remove sensitive text from the file.</p>
+            <p>Expose text hidden under black boxes, then perform glyph-level sub-run excision that preserves surrounding prose while scrubbing every surface.</p>
           </div>
 
           <div class="block">
             <div class="block-head"><span class="step">1</span><h3>Check for fake redactions</h3></div>
             <div class="actions-row">
               <button class="btn-primary" id="btnAuditFakeRedactions">Scan current PDF</button>
-              <button class="btn-secondary" id="btnLoadLeakInline">Load sample</button>
+              <button class="btn-secondary" id="btnLoadLeakInline">Load leak sample</button>
             </div>
             <div id="auditReportBox" class="output-card hidden"></div>
           </div>
 
           <div class="block">
-            <div class="block-head"><span class="step">2</span><h3>Remove sensitive text</h3></div>
+            <div class="block-head"><span class="step">2</span><h3>Glyph-level redaction &amp; surface scrubbing</h3></div>
             <div class="preset-checks">
               <label><input type="checkbox" class="pii-preset" value="\b\d{3}-\d{2}-\d{4}\b" checked /> US SSN</label>
               <label><input type="checkbox" class="pii-preset" value="[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}" checked /> Email addresses</label>
               <label><input type="checkbox" class="pii-preset" value="\b(?:\d[ -]*?){13,16}\b" checked /> Card / account numbers</label>
               <label><input type="checkbox" class="pii-preset" value="\b[A-Z]{5}\d{4}[A-Z]\b" /> Indian PAN</label>
-              <label><input type="checkbox" id="chkScrubMeta" checked /> Clear metadata</label>
+            </div>
+            <div class="sub-section-label">Surface scrubbing</div>
+            <div class="preset-checks">
+              <label><input type="checkbox" id="chkScrubMeta" checked /> Metadata (/Info &amp; XMP)</label>
+              <label><input type="checkbox" id="chkScrubAnnotations" checked /> Annotations</label>
+              <label><input type="checkbox" id="chkScrubFormFields" checked /> AcroForm fields</label>
+              <label><input type="checkbox" id="chkScrubOutlines" checked /> Bookmarks / outlines</label>
+              <label><input type="checkbox" id="chkApplyRedactAnnots" checked /> Apply /Redact annotations</label>
             </div>
             <div>
               <label class="field-label" for="customRedactRegex">Custom pattern (regex or keyword)</label>
@@ -95,8 +105,89 @@
             </div>
             <div class="actions-row">
               <button class="btn-danger" id="btnRunRedact">Redact and re-check</button>
+              <button class="btn-secondary" id="btnLoadPiiInline">Load mid-sentence PII sample</button>
             </div>
+            <div id="redactMetricsGrid" class="metric-strip hidden"></div>
             <div id="redactReportBox" class="output-card hidden"></div>
+          </div>
+        </div>
+
+        <!-- Optimize (/ObjStm) -->
+        <div class="tab-pane" id="tab-optimize">
+          <div class="pane-head">
+            <h2>Live /ObjStm Optimizer</h2>
+            <p>Pack indirect objects into Flate-compressed PDF 1.5+ object streams with a compact /XRef stream and dead-object garbage collection — zero upload.</p>
+          </div>
+
+          <div class="block">
+            <h3>Compression options</h3>
+            <div class="check-grid">
+              <label><input type="checkbox" id="chkOptObjStm" checked /> Pack into /Type /ObjStm</label>
+              <label><input type="checkbox" id="chkOptXRefStm" checked /> Write /Type /XRef stream</label>
+            </div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnRunOptimize">Optimize current PDF</button>
+              <button class="btn-secondary" id="btnLoadOptimizeSample">Load 40-row report</button>
+            </div>
+          </div>
+
+          <div id="optimizeResultPanel" class="block hidden">
+            <div class="metric-strip" id="optimizeMetrics"></div>
+            <div class="savings-bar-wrap">
+              <div class="savings-bar-head">
+                <span id="optimizeBarLabel">Size comparison</span>
+                <strong id="optimizeBarPct">0% saved</strong>
+              </div>
+              <div class="savings-bar-track" aria-label="Optimized size ratio">
+                <div class="savings-bar-fill" id="optimizeBarFill" style="width: 100%"></div>
+              </div>
+            </div>
+            <div id="optimizeReportBox" class="output-card"></div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnDownloadOptimized">Download optimized PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- AES-256 R6 Vault -->
+        <div class="tab-pane" id="tab-vault">
+          <div class="pane-head">
+            <h2>Client-Side AES-256 R6 Vault</h2>
+            <p>Encrypt to ISO 32000-2 V=5 R=6 (AES-256) or unlock RC4, AES-128, and AES-256 (R5 &amp; R6) PDFs locally in your browser.</p>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">1</span><h3>Encrypt to AES-256 (V=5, R=6)</h3></div>
+            <div class="form-grid">
+              <div>
+                <label class="field-label" for="vaultUserPwd">User password</label>
+                <input type="password" id="vaultUserPwd" class="text-input" value="pdfx-vault-256" placeholder="Required to open" />
+              </div>
+              <div>
+                <label class="field-label" for="vaultOwnerPwd">Owner password (optional)</label>
+                <input type="password" id="vaultOwnerPwd" class="text-input" placeholder="Defaults to user password" />
+              </div>
+            </div>
+            <label class="inline-check"><input type="checkbox" id="chkVaultEncryptMeta" checked /> Encrypt document metadata (/EncryptMetadata)</label>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnVaultEncrypt">Encrypt AES-256 R6</button>
+              <button class="btn-secondary" id="btnVaultInspect">Inspect cipher</button>
+              <button class="btn-secondary" id="btnVaultDownloadEnc" disabled>Download encrypted</button>
+            </div>
+            <div id="vaultCipherCards" class="audit-cards"></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">2</span><h3>Unlock encrypted PDF</h3></div>
+            <div>
+              <label class="field-label" for="vaultUnlockPwd">User or owner password</label>
+              <input type="password" id="vaultUnlockPwd" class="text-input" value="pdfx-vault-256" placeholder="Enter password to unlock" />
+            </div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnVaultUnlock">Unlock in browser</button>
+              <button class="btn-secondary" id="btnVaultDownloadUnlocked" disabled>Download unlocked</button>
+            </div>
+            <div id="vaultOutput" class="output-card hidden"></div>
           </div>
         </div>
 
@@ -227,27 +318,45 @@
           </div>
         </div>
 
-        <!-- Sign & benchmark -->
+        <!-- Signatures, DSS & benchmark -->
         <div class="tab-pane" id="tab-sign">
           <div class="pane-head">
-            <h2>Sign &amp; benchmark</h2>
-            <p>Prepare a signature placeholder and SHA-256 digest for an external signer, or measure engine speed.</p>
+            <h2>Signatures &amp; PAdES /DSS Inspector</h2>
+            <p>Structurally inspect signature fields, /SubFilter, /ByteRange coverage, /DocTimeStamp tokens, and /DSS LTV stores in-browser, or prepare an external /ByteRange digest.</p>
           </div>
-          <div class="form-grid">
-            <div>
-              <label class="field-label" for="signName">Signer</label>
-              <input type="text" id="signName" class="text-input" value="Lead Architect" />
+
+          <div class="block">
+            <h3>Inspect signatures &amp; /DSS LTV store</h3>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnInspectSignatures">Inspect current PDF</button>
+              <button class="btn-secondary" id="btnLoadSignedSample">Load signed + DSS sample</button>
             </div>
-            <div>
-              <label class="field-label" for="signReason">Reason</label>
-              <input type="text" id="signReason" class="text-input" value="Approved release" />
+            <div id="sigDssSummaryCards" class="audit-cards"></div>
+            <div id="sigEntriesContainer" class="sig-list"></div>
+            <details class="raw-details">
+              <summary>Raw signature &amp; /DSS JSON</summary>
+              <div id="sigInspectJson" class="output-card">Run signature inspection to see the structural report.</div>
+            </details>
+          </div>
+
+          <div class="block">
+            <h3>Prepare external signature /ByteRange &amp; benchmark</h3>
+            <div class="form-grid">
+              <div>
+                <label class="field-label" for="signName">Signer</label>
+                <input type="text" id="signName" class="text-input" value="Lead Architect" />
+              </div>
+              <div>
+                <label class="field-label" for="signReason">Reason</label>
+                <input type="text" id="signReason" class="text-input" value="Approved release" />
+              </div>
             </div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnPrepareSign">Prepare signature</button>
+              <button class="btn-secondary" id="btnRunBenchmark">Run benchmark</button>
+            </div>
+            <div id="signOutput" class="output-card hidden"></div>
           </div>
-          <div class="actions-row">
-            <button class="btn-primary" id="btnPrepareSign">Prepare signature</button>
-            <button class="btn-secondary" id="btnRunBenchmark">Run benchmark</button>
-          </div>
-          <div id="signOutput" class="output-card hidden"></div>
 
           <div class="block">
             <h3>Use from the command line or an AI agent</h3>

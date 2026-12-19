@@ -88,6 +88,8 @@ export interface FakeRedactionAuditReport {
   darkRectanglesInspected: number;
   hasVulnerabilities: boolean;
   findings: FakeRedactionFinding[];
+  pagesWithImages?: number[];
+  warnings?: string[];
 }
 
 export interface MergeOptions {
@@ -124,14 +126,155 @@ export interface RedactOptions {
   scrubMetadata?: boolean;
   replacementLabel?: string;
   drawBlackoutBar?: boolean;
+  scrubAnnotations?: boolean;
+  scrubFormFields?: boolean;
+  scrubOutlines?: boolean;
+  scrubPagePieceInfo?: boolean;
+  applyRedactAnnotations?: boolean;
 }
 
 export interface RedactResult {
   pagesScanned: number;
   textRunsRemoved: number;
+  subRunsSplit: number;
   regionsExcised: number;
+  annotationsScrubbed: number;
+  formFieldsScrubbed: number;
+  outlinesScrubbed: number;
+  pagePieceInfosScrubbed: number;
+  redactAnnotationsApplied: number;
   matchedSamples: string[];
   pdfBytes: Uint8Array;
+}
+
+export interface OptimizePdfOptions {
+  useObjectStreams?: boolean;
+  useXRefStream?: boolean;
+}
+
+export interface OptimizePdfResult {
+  inputBytes: number;
+  outputBytes: number;
+  savedBytes: number;
+  savingsPercent: number;
+  pageCount: number;
+  useObjectStreams: boolean;
+  useXRefStream: boolean;
+  pdfBytes: Uint8Array;
+}
+
+export interface EncryptAes256Options {
+  userPassword: string;
+  ownerPassword?: string;
+  encryptMetadata?: boolean;
+}
+
+export interface SecurityTransformResult {
+  security: PdfSecurityInfo;
+  previousSecurity?: PdfSecurityInfo | null;
+  pageCount: number;
+  byteLength: number;
+  pdfBytes: Uint8Array;
+}
+
+export interface DssSummary {
+  hasDss: boolean;
+  certCount: number;
+  ocspCount: number;
+  crlCount: number;
+  vriCount: number;
+  vriKeys: string[];
+}
+
+export interface SignatureInspectionEntry {
+  fieldName: string;
+  type?: string | null;
+  filter?: string | null;
+  subFilter?: string | null;
+  name?: string | null;
+  reason?: string | null;
+  location?: string | null;
+  signingDate?: string | null;
+  byteRange: number[];
+  isSigned: boolean;
+  isByteRangeValid: boolean;
+  coversWholeDocument: boolean;
+  modifiedAfterSigning: boolean;
+  isDocumentTimestamp: boolean;
+  hasVriEntry: boolean;
+  computedSha256Hex?: string | null;
+  status: string;
+  diagnostics: string[];
+}
+
+export interface InspectSignaturesAndDssResult {
+  totalSignatures: number;
+  documentTimestampCount: number;
+  cmsVerificationSupported: boolean;
+  dss: DssSummary;
+  signatures: SignatureInspectionEntry[];
+}
+
+export interface PdfDssInfo {
+  hasDss: boolean;
+  certCount: number;
+  ocspCount: number;
+  crlCount: number;
+  vriKeys: string[];
+}
+
+export interface SignerCertificateInfo {
+  subject: string;
+  issuer: string;
+  serialNumber: string;
+  thumbprint: string;
+  notBefore: string;
+  notAfter: string;
+  isCurrentlyValid: boolean;
+  isSelfSigned: boolean;
+  chainTrusted: boolean;
+  chainStatus: string[];
+}
+
+export interface PdfSignatureVerificationEntry {
+  fieldName: string;
+  signerName?: string | null;
+  reason?: string | null;
+  location?: string | null;
+  filter?: string | null;
+  subFilter?: string | null;
+  declaredSigningDate?: string | null;
+  cmsSigningTime?: string | null;
+  byteRange: number[];
+  isSigned: boolean;
+  isByteRangeValid: boolean;
+  coversWholeDocument: boolean;
+  modifiedAfterSigning: boolean;
+  digestAlgorithm?: string | null;
+  computedDigestHex?: string | null;
+  embeddedDigestHex?: string | null;
+  isDigestValid: boolean;
+  isCryptographicallyValid: boolean;
+  isValid: boolean;
+  status: string;
+  diagnostics: string[];
+  signerCertificate?: SignerCertificateInfo | null;
+  isDocumentTimestamp: boolean;
+  hasTimestamp: boolean;
+  timestampValid: boolean;
+  timestampUtc?: string | null;
+  hasDss: boolean;
+  hasVriForSignature: boolean;
+  padesLevel: string;
+}
+
+export interface PdfSignatureVerificationReport {
+  totalSignatures: number;
+  validSignatures: number;
+  allValid: boolean;
+  cmsVerificationSupported: boolean;
+  dss?: PdfDssInfo | null;
+  signatures: PdfSignatureVerificationEntry[];
 }
 
 export interface DocumentSpec {

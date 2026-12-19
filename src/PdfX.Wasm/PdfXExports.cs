@@ -19,7 +19,7 @@ namespace PdfX.Wasm;
 public static partial class PdfXExports
 {
     [JSExport]
-    public static string EngineInfo() => "PdfX.Wasm 0.7.0 (NetWasm 0.16 / Incremental + Audit + Lossless Merge)";
+    public static string EngineInfo() => "PdfX.Wasm 0.9.0-preview.1 (NetWasm / ObjStm + Glyph Redaction + AES-256 R6 + PAdES DSS)";
 
     [JSExport]
     public static string InspectPdf(byte[] pdfBytes)
@@ -184,14 +184,25 @@ public static partial class PdfXExports
             Regions = req.Regions.Select(r => new RedactionBox(r.PageIndex, r.X, r.Y, r.Width, r.Height)).ToList(),
             ScrubMetadata = req.ScrubMetadata,
             ReplacementLabel = req.ReplacementLabel,
-            DrawBlackoutBar = req.DrawBlackoutBar
+            DrawBlackoutBar = req.DrawBlackoutBar,
+            ScrubAnnotations = req.ScrubAnnotations,
+            ScrubFormFields = req.ScrubFormFields,
+            ScrubOutlines = req.ScrubOutlines,
+            ScrubPagePieceInfo = req.ScrubPagePieceInfo,
+            ApplyRedactAnnotations = req.ApplyRedactAnnotations
         });
 
         var resp = new RedactResponse
         {
             PagesScanned = report.PagesScanned,
             TextRunsRemoved = report.TextRunsRemoved,
+            SubRunsSplit = report.SubRunsSplit,
             RegionsExcised = report.RegionsExcised,
+            AnnotationsScrubbed = report.AnnotationsScrubbed,
+            FormFieldsScrubbed = report.FormFieldsScrubbed,
+            OutlinesScrubbed = report.OutlinesScrubbed,
+            PagePieceInfosScrubbed = report.PagePieceInfosScrubbed,
+            RedactAnnotationsApplied = report.RedactAnnotationsApplied,
             MatchedSamples = report.MatchedSamples,
             PdfBase64 = Convert.ToBase64String(doc.ToArray())
         };
@@ -257,6 +268,91 @@ public static partial class PdfXExports
     }
 
     [JSExport]
+    public static string InspectSignaturesAndDss(byte[] pdfBytes)
+    {
+        var report = PdfSignatureVerifier.Verify(pdfBytes);
+        var dss = report.Dss ?? new PdfDssInfo();
+
+        var entries = new List<SignatureInspectionEntryDto>(report.Signatures.Count);
+        foreach (var sig in report.Signatures)
+        {
+            entries.Add(new SignatureInspectionEntryDto
+            {
+                FieldName = sig.FieldName,
+                Type = sig.IsDocumentTimestamp ? "DocTimeStamp" : (sig.IsSigned ? "Sig" : null),
+                Filter = sig.Filter,
+                SubFilter = sig.SubFilter,
+                Name = sig.SignerName,
+                Reason = sig.Reason,
+                Location = sig.Location,
+                SigningDate = sig.DeclaredSigningDate,
+                ByteRange = sig.ByteRange,
+                IsSigned = sig.IsSigned,
+                IsByteRangeValid = sig.IsByteRangeValid,
+                CoversWholeDocument = sig.CoversWholeDocument,
+                ModifiedAfterSigning = sig.ModifiedAfterSigning,
+                IsDocumentTimestamp = sig.IsDocumentTimestamp,
+                HasVriEntry = sig.HasVriForSignature,
+                ComputedSha256Hex = sig.ComputedDigestHex,
+                Status = sig.Status,
+                Diagnostics = sig.Diagnostics
+            });
+        }
+
+        var resp = new InspectSignaturesAndDssResponse
+        {
+            TotalSignatures = entries.Count,
+            DocumentTimestampCount = entries.Count(e => e.IsDocumentTimestamp),
+            CmsVerificationSupported = report.CmsVerificationSupported,
+            Dss = new DssSummaryDto
+            {
+                HasDss = dss.HasDss,
+                CertCount = dss.CertCount,
+                OcspCount = dss.OcspCount,
+                CrlCount = dss.CrlCount,
+                VriCount = dss.VriKeys.Count,
+                VriKeys = dss.VriKeys
+            },
+            Signatures = entries
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.InspectSignaturesAndDssResponse);
+    }
+
+    [JSExport]
+    public static string OptimizePdf(byte[] pdfBytes, bool useObjectStreams = true, bool useXRefStream = true)
+    {
+        using var doc = PdfDocument.Open(pdfBytes);
+        var optimized = doc.ToArray(new PdfSaveOptions
+        {
+            UseObjectStreams = useObjectStreams,
+            UseXRefStream = useXRefStream,
+            GarbageCollectUnusedObjects = true,
+            CompressStreams = true,
+            Deterministic = true
+        });
+
+        int inputBytes = pdfBytes.Length;
+        int outputBytes = optimized.Length;
+        int savedBytes = inputBytes - outputBytes;
+        double savingsPercent = inputBytes > 0
+            ? Math.Round((savedBytes * 100.0) / inputBytes, 2)
+            : 0;
+
+        var resp = new OptimizePdfResponse
+        {
+            InputBytes = inputBytes,
+            OutputBytes = outputBytes,
+            SavedBytes = savedBytes,
+            SavingsPercent = savingsPercent,
+            PageCount = doc.PageCount,
+            UseObjectStreams = useObjectStreams,
+            UseXRefStream = useXRefStream || useObjectStreams,
+            PdfBase64 = Convert.ToBase64String(optimized)
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.OptimizePdfResponse);
+    }
+
+    [JSExport]
     public static byte[] EncryptPdf(byte[] pdfBytes, string encryptJson)
     {
         var req = JsonSerializer.Deserialize(encryptJson, PdfXWorkerJsonContext.Default.EncryptRequest)
@@ -267,12 +363,53 @@ public static partial class PdfXExports
     }
 
     [JSExport]
+    public static string EncryptAes256(byte[] pdfBytes, string userPassword, string ownerPassword, bool encryptMetadata = true)
+    {
+        using var doc = PdfDocument.Open(pdfBytes);
+        var previous = PdfSecurityHandler.InspectSecurity(doc);
+        PdfSecurityHandler.EncryptDocumentAes256(doc, userPassword, ownerPassword, encryptMetadata: encryptMetadata);
+        var encryptedBytes = doc.ToArray(new PdfSaveOptions { Version = doc.Version });
+        var security = PdfSecurityHandler.InspectSecurity(doc);
+
+        var resp = new SecurityTransformResponse
+        {
+            PreviousSecurity = previous,
+            Security = security,
+            PageCount = doc.PageCount,
+            ByteLength = encryptedBytes.Length,
+            PdfBase64 = Convert.ToBase64String(encryptedBytes)
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.SecurityTransformResponse);
+    }
+
+    [JSExport]
     public static byte[] UnlockPdf(byte[] pdfBytes, string password)
     {
         using var doc = PdfDocument.Open(pdfBytes);
         if (!PdfSecurityHandler.TryUnlock(doc, password))
             throw new UnauthorizedAccessException("Incorrect PDF password.");
         return doc.ToArray();
+    }
+
+    [JSExport]
+    public static string UnlockPdfDetailed(byte[] pdfBytes, string password)
+    {
+        using var doc = PdfDocument.Open(pdfBytes);
+        var previous = PdfSecurityHandler.InspectSecurity(doc);
+        if (!PdfSecurityHandler.TryUnlock(doc, password))
+            throw new UnauthorizedAccessException("Incorrect PDF password.");
+        var unlockedBytes = doc.ToArray();
+        var security = PdfSecurityHandler.InspectSecurity(doc);
+
+        var resp = new SecurityTransformResponse
+        {
+            PreviousSecurity = previous,
+            Security = security,
+            PageCount = doc.PageCount,
+            ByteLength = unlockedBytes.Length,
+            PdfBase64 = Convert.ToBase64String(unlockedBytes)
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.SecurityTransformResponse);
     }
 
     private static string SummarizeObject(PdfObject obj) => obj switch

@@ -60,6 +60,11 @@ public sealed class RedactRequest
     public bool ScrubMetadata { get; set; } = true;
     public string ReplacementLabel { get; set; } = "[REDACTED]";
     public bool DrawBlackoutBar { get; set; } = true;
+    public bool ScrubAnnotations { get; set; } = false;
+    public bool ScrubFormFields { get; set; } = false;
+    public bool ScrubOutlines { get; set; } = false;
+    public bool ScrubPagePieceInfo { get; set; } = false;
+    public bool ApplyRedactAnnotations { get; set; } = false;
 }
 
 public sealed class RedactRectDto
@@ -75,7 +80,13 @@ public sealed class RedactResponse
 {
     public int PagesScanned { get; set; }
     public int TextRunsRemoved { get; set; }
+    public int SubRunsSplit { get; set; }
     public int RegionsExcised { get; set; }
+    public int AnnotationsScrubbed { get; set; }
+    public int FormFieldsScrubbed { get; set; }
+    public int OutlinesScrubbed { get; set; }
+    public int PagePieceInfosScrubbed { get; set; }
+    public int RedactAnnotationsApplied { get; set; }
     public List<string> MatchedSamples { get; set; } = [];
     public string PdfBase64 { get; set; } = "";
 }
@@ -130,6 +141,68 @@ public sealed class EncryptRequest
     public bool UseAes128 { get; set; } = true;
 }
 
+public sealed class OptimizePdfResponse
+{
+    public int InputBytes { get; set; }
+    public int OutputBytes { get; set; }
+    public int SavedBytes { get; set; }
+    public double SavingsPercent { get; set; }
+    public int PageCount { get; set; }
+    public bool UseObjectStreams { get; set; }
+    public bool UseXRefStream { get; set; }
+    public string PdfBase64 { get; set; } = "";
+}
+
+public sealed class SecurityTransformResponse
+{
+    public PdfSecurityInfo Security { get; set; } = new();
+    public PdfSecurityInfo? PreviousSecurity { get; set; }
+    public int PageCount { get; set; }
+    public int ByteLength { get; set; }
+    public string PdfBase64 { get; set; } = "";
+}
+
+public sealed class DssSummaryDto
+{
+    public bool HasDss { get; set; }
+    public int CertCount { get; set; }
+    public int OcspCount { get; set; }
+    public int CrlCount { get; set; }
+    public int VriCount { get; set; }
+    public List<string> VriKeys { get; set; } = [];
+}
+
+public sealed class SignatureInspectionEntryDto
+{
+    public string FieldName { get; set; } = "";
+    public string? Type { get; set; }
+    public string? Filter { get; set; }
+    public string? SubFilter { get; set; }
+    public string? Name { get; set; }
+    public string? Reason { get; set; }
+    public string? Location { get; set; }
+    public string? SigningDate { get; set; }
+    public long[] ByteRange { get; set; } = [];
+    public bool IsSigned { get; set; }
+    public bool IsByteRangeValid { get; set; }
+    public bool CoversWholeDocument { get; set; }
+    public bool ModifiedAfterSigning { get; set; }
+    public bool IsDocumentTimestamp { get; set; }
+    public bool HasVriEntry { get; set; }
+    public string? ComputedSha256Hex { get; set; }
+    public string Status { get; set; } = "";
+    public List<string> Diagnostics { get; set; } = [];
+}
+
+public sealed class InspectSignaturesAndDssResponse
+{
+    public int TotalSignatures { get; set; }
+    public int DocumentTimestampCount { get; set; }
+    public bool CmsVerificationSupported { get; set; }
+    public DssSummaryDto Dss { get; set; } = new();
+    public List<SignatureInspectionEntryDto> Signatures { get; set; } = [];
+}
+
 [JsonSourceGenerationOptions(
     PropertyNameCaseInsensitive = true,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
@@ -153,9 +226,15 @@ public sealed class EncryptRequest
 [JsonSerializable(typeof(PdfSignatureVerificationReport))]
 [JsonSerializable(typeof(PdfSignatureVerificationEntry))]
 [JsonSerializable(typeof(SignerCertificateInfo))]
+[JsonSerializable(typeof(PdfDssInfo))]
 [JsonSerializable(typeof(PageIndicesRequest))]
 [JsonSerializable(typeof(MergeBatchRequest))]
 [JsonSerializable(typeof(EncryptRequest))]
+[JsonSerializable(typeof(OptimizePdfResponse))]
+[JsonSerializable(typeof(SecurityTransformResponse))]
+[JsonSerializable(typeof(DssSummaryDto))]
+[JsonSerializable(typeof(SignatureInspectionEntryDto))]
+[JsonSerializable(typeof(InspectSignaturesAndDssResponse))]
 public sealed partial class PdfXWorkerJsonContext : JsonSerializerContext
 {
 }
