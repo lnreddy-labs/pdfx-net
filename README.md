@@ -41,11 +41,11 @@ dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o art
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| PDF Parser & Writer (`Span<byte>`) | Available | PDF 1.4–2.0 core objects, classic XRef & compressed `/ObjStm` + `/Type /XRef` stream writing, xref recovery, parser resource limits |
+| PDF Parser & Writer (`Span<byte>`) | Available | Lazy XRef + zero-copy `ReadOnlyMemory<byte>` stream slicing, PDF 1.4–2.0 core objects, classic XRef & compressed `/ObjStm` + `/Type /XRef` stream writing, xref recovery, parser resource limits |
 | Stream Filters | Available | `FlateDecode`, `ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `RunLengthDecode` |
 | Byte-Preserving Incremental Save | Available | Appends dirty/new objects with `/Prev` XRef; auto-falls back to full rewrite if XRef is damaged |
-| Fake-Redaction Security Auditor | Available | Detects opaque dark rectangles painted over surviving text runs |
-| Content-Stream Text Redaction | Available | Regex excision with `ToUnicode`/CID decoding, CTM-aware text tracking, and metadata scrubbing (does not OCR scanned images) |
+| Fake-Redaction Security Auditor | Available | Glyph-level detection of opaque dark rectangles painted over surviving text |
+| Content-Stream Text Redaction | Available | True glyph/sub-run-boundary regex & region excision (preserving surrounding text & CID glyph bytes), `/Subtype /Redact` annotation application, plus metadata, annotation, AcroForm, outline, and `/PieceInfo` scrubbing (does not OCR scanned images) |
 | Merge, Extract & Stamping | Available | Preserves bookmarks (`/Outlines`), `/Link` targets, OCG layers, attachments, AcroForms (with field collision namespacing); watermarks & Bates stamps |
 | AcroForms | Available | List fields, fill text/choice/checkbox values, optional flattening |
 | Encryption & Decryption | Available | Decrypts RC4-40/128, AES-128, AES-256 (R5 & R6); encrypts AES-256 Revision 6 (ISO 32000-2 Algorithm 2.B + `/Perms`), AES-128, and RC4-128 |

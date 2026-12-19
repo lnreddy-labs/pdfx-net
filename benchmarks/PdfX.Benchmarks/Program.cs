@@ -129,7 +129,7 @@ internal static class Program
                 if (count != expectedPages || string.IsNullOrEmpty(meta.Title))
                     throw new InvalidOperationException($"PdfX validation failed: pages={count}");
                 return count;
-            }, extraMetric: "Eager full-object parse + copy"),
+            }, extraMetric: "Lazy XRef + zero-copy streams"),
 
             RunBenchmark(title, "Broadside", warmup, iters, () =>
             {

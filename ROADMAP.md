@@ -22,8 +22,10 @@ This roadmap outlines the planned evolution of PdfX toward a stable `1.0.0` rele
 - **Compressed Object Streams (`/ObjStm`) & XRef Streams Writing:** Completed — PDF 1.5+ `/Type /ObjStm` + `/Type /XRef` (PNG Up Predictor 12 + `FlateDecode`) serialization with strict §7.5.7 exclusion rules.
 - **Long-Term Validation (PAdES-LTV) & RFC 3161 Timestamps:** Completed — Document Security Store (`/DSS` + `/VRI`), RFC 3161 `TimeStampReq`/`TimeStampResp`/`TSTInfo`, embedded `id-aa-signatureTimeStampToken` (`PAdES-B-T`), and incremental `/DocTimeStamp` (`ETSI.RFC3161`, `PAdES-B-LTA`).
 - **CI-Enforced ISO 32000-2 Conformance Map & Benchmarks:** Completed — `docs/conformance/iso-32000-2.md` verified by `ConformanceMapTests` and reproducible `benchmarks/PdfX.Benchmarks` suite (`docs/benchmarks.md`).
-- **Richer Layout Primitives:** Planned — vector paths, SVG subset import, multi-column flow, and page-number expressions in `PdfX.Layout`.
-- **Expanded Redaction Coverage:** Planned — annotation, form-field value, and outline/bookmark scrubbing options.
+- **Lazy Parsing & Zero-Copy Streams:** Completed — on-demand XRef object loading, `ReadOnlyMemory<byte>` zero-copy stream slicing, and cached page tree (cutting 4 MB binary-heavy parse from `8.05 MB` to `27.1 KB`).
+- **Expanded Redaction Coverage & Glyph-Level Excision:** Completed — glyph/sub-run-boundary excision (preserving surrounding prose & CID glyph bytes), `/Subtype /Redact` annotation application, and opt-in annotation, AcroForm `/V`, outline, and page `/PieceInfo` scrubbing.
+- **CI Independent `qpdf` v0.9 Oracles & `pdfx optimize`:** Completed — `pdfx optimize --objstm` / `pdf_optimize`, env-var password flags, and CI `qpdf --check` verification of `/ObjStm`, AES-256 R6 (user + owner), and CAdES signatures.
+- **Richer Layout Primitives:** Planned — TrueType font embedding/subsetting, vector paths, SVG subset import, PNG/Flate images, multi-column flow, and page-number expressions in `PdfX.Layout`.
 
 ## `v1.0.0` (General Availability)
 - Public API freeze and SemVer stability guarantees for `PdfX.Core` and `PdfX.Layout`.

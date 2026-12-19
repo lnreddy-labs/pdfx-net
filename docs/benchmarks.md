@@ -1,8 +1,8 @@
 # PdfX Performance Benchmarks
 
-This report documents reproducible, head-to-head benchmarks comparing **PdfX** against three open-source .NET PDF libraries — **Broadside**, **PdfPig**, and **PDFsharp** — across parsing, text extraction, merging, incremental saves, content-stream redaction, declarative layout composition, and AES-128 decryption.
+This report documents reproducible, head-to-head benchmarks comparing **PdfX** against three open-source .NET PDF libraries — **Broadside**, **PdfPig**, and **PDFsharp** — across parsing, text extraction, merging, incremental saves, glyph-level content-stream redaction, declarative layout composition, and AES-128 decryption.
 
-> **Benchmarking philosophy:** Benchmarks are only useful if they are reproducible, validated for correctness, and honest about losses. Every fixture is generated deterministically in code, every iteration validates its output (page counts, extracted character counts, zero surviving PII after redaction), and we explicitly include workloads designed to expose **where PdfX loses** — most notably binary-heavy PDF inspection (`1d`), where PdfX's eager parser loses by 5.76x on speed and 198x on memory to Broadside's lazy parser.
+> **Benchmarking philosophy:** Benchmarks are only useful if they are reproducible, validated for correctness, and honest about trade-offs and losses. Every fixture is generated deterministically in code, every iteration validates its output (page counts, extracted character counts, zero surviving PII after redaction), and we explicitly report both where PdfX leads and where it loses or trades throughput for precision (including the before/after impact of moving PdfX from eager parsing to lazy zero-copy parsing).
 
 ---
 
@@ -35,8 +35,8 @@ Source code for the harness and fixture generator:
 | **Memory** | 16 GB RAM (13.9 GB usable) |
 | **OS** | Microsoft Windows 11 Home (`10.0.26300`, `win-x64`) |
 | **.NET Runtime / SDK** | `.NET 10.0.16` (`net10.0`, Server GC enabled), built with `.NET SDK 11.0.101` |
-| **PdfX** | `0.8.0-preview.1` (MIT — zero-reflection, `Span<byte>` lexer/parser, `net10.0` + `net10.0-netwasm`) |
-| **Broadside** | `1.1.0-rc.2` + `Broadside.Layout` `1.1.0-rc.2` (prerelease on NuGet) |
+| **PdfX** | `0.8.0-preview.1+` (`main` with lazy XRef parsing, zero-copy `ReadOnlyMemory<byte>` stream slicing, cached page tree, and glyph-level redaction; MIT) |
+| **Broadside** | `1.1.0-rc.2` + `Broadside.Layout` `1.1.0-rc.2` (MIT prerelease on NuGet) |
 | **PdfPig** | `0.1.16` (Apache-2.0 — popular .NET PDF parser & text extractor) |
 | **PDFsharp** | `6.2.4` (MIT — latest pure-MIT release prior to `6.5.x` runtime license key checks) |
 
@@ -64,16 +64,32 @@ Source code for the harness and fixture generator:
 
 | Workload | Latency Winner | Memory Winner | PdfX Result |
 |---|---|---|---|
-| **1a. Parse & Inspect (10p)** | **PdfX** (`0.296 ms`) | **Broadside** (`40.6 KB`) | 1.44x–1.69x faster; allocates 1.65x more than Broadside |
-| **1b. Parse & Inspect (100p)** | **PdfX** (`2.09 ms`) | **Broadside** (`311.3 KB`) | 1.40x–1.87x faster; allocates 1.79x more than Broadside |
-| **1c. Parse & Inspect (250p)** | **PdfX** (`4.65 ms`) | **Broadside** (`719.4 KB`) | 1.35x–2.06x faster median; PDFsharp tighter P95; allocates 1.81x more than Broadside |
-| **1d. Parse & Inspect (4 MB Binary)** | **Broadside** (`0.363 ms`) | **Broadside** (`40.6 KB`) | **PdfX loses decisively:** 5.76x slower & **198x more memory** than Broadside |
-| **2. Text Extraction (50p, ~204k chars)** | **PdfX** (`36.95 ms`) | **PdfX** (`11.36 MB`) | **2.64x faster / 7.4x less memory** than PdfPig; **3.07x faster / 4.0x less memory** than Broadside |
-| **3. Document Merge (10 × 10p → 100p)** | **PdfX** (`2.42 ms`) | **Broadside** (`1.35 MB`) | 1.64x faster than Broadside, 4.32x faster than PDFsharp; allocates 16% more than Broadside |
-| **4. Incremental Save (1p edit on 100p)** | **PdfX** (`0.658 ms`) | **Broadside** (`714.0 KB`) | 1.94x faster than Broadside Inc, 10.1x faster than PDFsharp; smallest delta (`+1.1 KB`) |
-| **5. Redaction + Audit (50p PII)** | **PdfX** (`17.41 ms`) | **PdfX** (`7.09 MB`) | 6.92x faster than Broadside (run-level vs glyph-level; see scope caveats); unique `4.67 ms` leak audit |
-| **6. Declarative Layout (50p tables)** | **PdfX.Layout** (`38.16 ms`) | **PdfX.Layout** (`7.04 MB`) | 12.7x faster / 9.9x less memory (Standard-14 single-pass vs full typographic flow engine) |
-| **7. AES-128 Decrypt + Open (20p)** | **PdfX** (`0.478 ms`) | **PDFsharp** (`263.6 KB`*) | 2.13x–3.70x faster; PDFsharp allocates 3.5% less (*without text extraction) |
+| **1a. Parse & Inspect (10p)** | **PdfX** (`0.258 ms`) | **PdfX** (`27.2 KB`) | **1.52x–2.25x faster**; **1.49x–3.08x less memory** than all peers |
+| **1b. Parse & Inspect (100p)** | **PdfX** (`1.39 ms`) | **PdfX** (`222.2 KB`) | **2.47x–3.31x faster**; **1.40x–2.76x less memory** than all peers |
+| **1c. Parse & Inspect (250p)** | **PdfX** (`3.09 ms`) | **PdfX** (`524.6 KB`) | **1.94x–3.07x faster** (P95 `4.93 ms` also best); **1.37x–2.80x less memory** |
+| **1d. Parse & Inspect (4 MB Binary)** | **PdfX** (`0.169 ms`) | **PdfX** (`27.1 KB`) | **3.70x faster & 1.50x less memory than Broadside** (flipped from a 5.76x / 198x loss!) |
+| **2. Text Extraction (50p, ~204k chars)** | **PdfX** (`33.56 ms`) | **PdfX** (`10.10 MB`) | **2.90x faster / 8.4x less memory** than PdfPig; **3.44x faster / 4.5x less memory** than Broadside |
+| **3. Document Merge (10 × 10p → 100p)** | **PdfX** (`2.86 ms`) | **PdfX** (`1.24 MB`) | **1.43x faster & 8% less memory** than Broadside; **3.81x faster & 2.3x less memory** than PDFsharp |
+| **4a. Incremental Save (1p edit on 100p)** | **PdfX** (`0.478 ms`) | **PdfX** (`444.9 KB`) | **2.63x faster & 1.60x less memory** than Broadside Inc; smallest delta (`+1.1 KB`). *(Full Rewrite loses slightly to Broadside: `2.29 ms` vs `2.04 ms`.)* |
+| **5. Glyph-Level Redact + Audit (50p)** | **PdfX** (`40.78 ms`) | **PdfX** (`20.22 MB`) | **2.81x faster & 25% less memory** than Broadside with true sub-run glyph splitting; unique `9.68 ms` glyph-level leak audit |
+| **6. Declarative Layout (50p tables)** | **PdfX.Layout** (`30.77 ms`) | **PdfX.Layout** (`6.85 MB`) | 16.1x faster / 10.2x less memory *(narrower scope: Standard-14 single-pass vs full typographic flow engine)* |
+| **7. AES-128 Decrypt + Open (20p)** | **PdfX** (`0.562 ms`) | **PdfX** (`245.8 KB`) | **1.62x–2.64x faster** and lowest memory across all peers |
+
+---
+
+## Before vs. After: Impact of Lazy Parsing, Zero-Copy Streams & Glyph-Level Redaction
+
+This suite previously exposed major losses when `PdfDocument.Open` eagerly parsed all indirect objects and copied `_originalBytes = pdfBytes.ToArray()`. Replacing eager parsing with lazy XRef-only open, `ReadOnlyMemory<byte>` zero-copy stream slicing, and a cached page tree produced the following real deltas on this exact machine:
+
+| Workload | PdfX Before (Eager + Copy) | PdfX After (Lazy + Zero-Copy) | Delta |
+|---|---:|---:|---|
+| **1d. 4 MB Binary Parse** | `2.09 ms` / `8.05 MB` *(lost 5.76x & 198x to Broadside)* | **`0.169 ms` / `27.1 KB`** *(beats Broadside 3.70x & 1.50x)* | **12.4x faster, 297x less memory** |
+| **1a. 10p Parse** | `0.296 ms` / `67.1 KB` | **`0.258 ms` / `27.2 KB`** | **1.15x faster, 2.47x less memory** |
+| **1b. 100p Parse** | `2.09 ms` / `556.5 KB` | **`1.39 ms` / `222.2 KB`** | **1.50x faster, 2.50x less memory** |
+| **1c. 250p Parse** | `4.65 ms` (P95 `10.33 ms`) / `1.27 MB` | **`3.09 ms` (P95 `4.93 ms`) / `524.6 KB`** | **1.50x faster (2.1x P95), 2.48x less memory** |
+| **3. Merge 10 × 10p** | `2.42 ms` / `1.57 MB` | **`2.86 ms` / `1.24 MB`** | **21% less memory** *(minor lazy-lookup latency overhead)* |
+| **4a. Incremental Save 100p** | `0.658 ms` / `816.5 KB` | **`0.478 ms` / `444.9 KB`** | **1.38x faster, 1.84x less memory** |
+| **5. PII Redact + Save 50p** | `17.41 ms` / `7.09 MB` *(whole-run excision)* | **`40.78 ms` / `20.22 MB`** *(glyph-level sub-run splitting)* | **2.34x slower / 2.85x more memory** *(intentional accuracy upgrade; still 2.81x faster than Broadside)* |
 
 ---
 
@@ -85,37 +101,37 @@ Source code for the harness and fixture generator:
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Parse Model |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **0.296 ms** | 0.326 ms | 0.458 ms | 67.1 KB | 3,383 ops/s | 1.00x (baseline) | Eager full-object parse + copy |
-| Broadside | 0.425 ms | 0.817 ms | 0.841 ms | **40.6 KB** | 2,352 ops/s | 1.44x (1.44x slower) | Lazy XRef/catalog parse |
-| PDFsharp | 0.461 ms | 0.551 ms | 0.991 ms | 83.8 KB | 2,168 ops/s | 1.56x (1.56x slower) | Import mode (eager xref + objects) |
-| PdfPig | 0.499 ms | 0.528 ms | 0.693 ms | 81.4 KB | 2,006 ops/s | 1.69x (1.69x slower) | Lazy page-tree parse |
+| **PdfX** | **0.258 ms** | 0.261 ms | **0.295 ms** | **27.2 KB** | **3,883 ops/s** | 1.00x (baseline) | Lazy XRef + zero-copy streams |
+| PDFsharp | 0.393 ms | 0.462 ms | 0.822 ms | 83.8 KB | 2,548 ops/s | 1.52x (1.52x slower) | Import mode (eager xref + objects) |
+| PdfPig | 0.516 ms | 0.555 ms | 0.692 ms | 81.4 KB | 1,938 ops/s | 2.00x (2.00x slower) | Lazy page-tree parse |
+| Broadside | 0.578 ms | 0.579 ms | 0.627 ms | 40.6 KB | 1,729 ops/s | 2.25x (2.25x slower) | Lazy XRef/catalog parse |
 
 #### 1b. Medium — 100-page Report (`100.0 KB`)
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Parse Model |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **2.09 ms** | 2.15 ms | 2.32 ms | 556.5 KB | 478.5 ops/s | 1.00x (baseline) | Eager full-object parse + copy |
-| PDFsharp | 2.92 ms | 3.36 ms | 4.64 ms | 613.6 KB | 342.4 ops/s | 1.40x (1.40x slower) | Import mode (eager xref + objects) |
-| Broadside | 3.83 ms | 3.88 ms | 4.69 ms | **311.3 KB** | 261.0 ops/s | 1.83x (1.83x slower) | Lazy XRef/catalog parse |
-| PdfPig | 3.91 ms | 4.15 ms | 5.82 ms | 501.3 KB | 255.9 ops/s | 1.87x (1.87x slower) | Lazy page-tree parse |
+| **PdfX** | **1.39 ms** | 1.44 ms | **1.66 ms** | **222.2 KB** | **717.4 ops/s** | 1.00x (baseline) | Lazy XRef + zero-copy streams |
+| Broadside | 3.44 ms | 3.49 ms | 3.79 ms | 311.3 KB | 290.7 ops/s | 2.47x (2.47x slower) | Lazy XRef/catalog parse |
+| PDFsharp | 3.54 ms | 4.05 ms | 4.08 ms | 613.6 KB | 282.2 ops/s | 2.54x (2.54x slower) | Import mode (eager xref + objects) |
+| PdfPig | 4.61 ms | 4.84 ms | 6.50 ms | 501.3 KB | 216.9 ops/s | 3.31x (3.31x slower) | Lazy page-tree parse |
 
 #### 1c. Large — 250-page Document (`239.1 KB`)
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Parse Model |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **4.65 ms** | 5.51 ms | 10.33 ms | 1.27 MB | 215.2 ops/s | 1.00x (baseline) | Eager full-object parse + copy |
-| PDFsharp | 6.29 ms | 6.30 ms | **6.63 ms** | 1.47 MB | 158.9 ops/s | 1.35x (1.35x slower) | Import mode (eager xref + objects) |
-| Broadside | 7.14 ms | 7.85 ms | 10.88 ms | **719.4 KB** | 140.0 ops/s | 1.54x (1.54x slower) | Lazy XRef/catalog parse |
-| PdfPig | 9.55 ms | 10.16 ms | 15.28 ms | 1.11 MB | 104.7 ops/s | 2.06x (2.06x slower) | Lazy page-tree parse |
+| **PdfX** | **3.09 ms** | 3.47 ms | **4.93 ms** | **524.6 KB** | **323.7 ops/s** | 1.00x (baseline) | Lazy XRef + zero-copy streams |
+| PDFsharp | 5.99 ms | 6.13 ms | 7.35 ms | 1.47 MB | 167.0 ops/s | 1.94x (1.94x slower) | Import mode (eager xref + objects) |
+| Broadside | 7.04 ms | 8.24 ms | 10.37 ms | 719.4 KB | 142.1 ops/s | 2.28x (2.28x slower) | Lazy XRef/catalog parse |
+| PdfPig | 9.50 ms | 10.19 ms | 15.52 ms | 1.11 MB | 105.3 ops/s | 3.07x (3.07x slower) | Lazy page-tree parse |
 
 #### 1d. Binary-Heavy — 10-page Document + 4 MB Stream Payload (`4.00 MB`)
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Parse Model |
 |---|---:|---:|---:|---:|---:|---:|---|
-| PdfX | 2.09 ms | 3.08 ms | 3.58 ms | 8.05 MB | 477.9 ops/s | 1.00x (baseline) | Eager full-object parse + copy |
-| **Broadside** | **0.363 ms** | 0.396 ms | 0.582 ms | **40.6 KB** | **2,754 ops/s** | **0.17x (5.76x faster)** | Lazy XRef/catalog parse |
-| PdfPig | 0.483 ms | 0.499 ms | 0.544 ms | 84.2 KB | 2,071 ops/s | 0.23x (4.33x faster) | Lazy page-tree parse |
-| PDFsharp | 1.35 ms | 2.25 ms | 3.11 ms | 4.08 MB | 739.3 ops/s | 0.65x (1.55x faster) | Import mode (eager xref + objects) |
+| **PdfX** | **0.169 ms** | 0.190 ms | **0.301 ms** | **27.1 KB** | **5,928 ops/s** | 1.00x (baseline) | Lazy XRef + zero-copy streams |
+| PdfPig | 0.508 ms | 0.548 ms | 0.735 ms | 84.2 KB | 1,967 ops/s | 3.01x (3.01x slower) | Lazy page-tree parse |
+| Broadside | 0.624 ms | 0.777 ms | 1.13 ms | 40.6 KB | 1,603 ops/s | 3.70x (3.70x slower) | Lazy XRef/catalog parse |
+| PDFsharp | 1.27 ms | 2.34 ms | 4.76 ms | 4.08 MB | 786.2 ops/s | 7.54x (7.54x slower) | Import mode (eager xref + objects) |
 
 ---
 
@@ -125,9 +141,9 @@ End-to-end **Open + Extract All 50 Pages** (`TextHeavy50Pages`, `54.3 KB` compre
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Extracted / Pages/sec |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **36.95 ms** | 40.24 ms | 77.27 ms | **11.36 MB** | **27.1 ops/s** | 1.00x (baseline) | 204,071 chars (**1,353 pg/s**) |
-| PdfPig | 97.37 ms | 97.12 ms | 106.8 ms | 84.59 MB | 10.3 ops/s | 2.64x (2.64x slower) | 202,123 chars (514 pg/s) |
-| Broadside | 113.6 ms | 111.3 ms | 126.4 ms | 45.53 MB | 8.81 ops/s | 3.07x (3.07x slower) | 204,023 chars (440 pg/s) |
+| **PdfX** | **33.56 ms** | 45.10 ms | **83.06 ms** | **10.10 MB** | **29.8 ops/s** | 1.00x (baseline) | 204,071 chars (**1,490 pg/s**) |
+| PdfPig | 97.22 ms | 98.02 ms | 109.2 ms | 84.59 MB | 10.3 ops/s | 2.90x (2.90x slower) | 202,123 chars (514 pg/s) |
+| Broadside | 115.5 ms | 115.5 ms | 131.5 ms | 45.53 MB | 8.66 ops/s | 3.44x (3.44x slower) | 204,023 chars (433 pg/s) |
 
 ---
 
@@ -137,9 +153,9 @@ End-to-end **Open all 10 source PDFs + Merge into 100-page PDF + Serialize to by
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Output Size |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **2.42 ms** | 3.55 ms | 8.55 ms | 1.57 MB | **412.7 ops/s** | 1.00x (baseline) | 106.5 KB output |
-| Broadside | 3.97 ms | 5.01 ms | 9.57 ms | **1.35 MB** | 251.9 ops/s | 1.64x (1.64x slower) | 108.5 KB output |
-| PDFsharp | 10.46 ms | 13.60 ms | 24.64 ms | 2.89 MB | 95.6 ops/s | 4.32x (4.32x slower) | 109.1 KB output |
+| **PdfX** | **2.86 ms** | 4.12 ms | **9.70 ms** | **1.24 MB** | **349.7 ops/s** | 1.00x (baseline) | 106.5 KB output |
+| Broadside | 4.10 ms | 5.48 ms | 11.46 ms | 1.35 MB | 244.0 ops/s | 1.43x (1.43x slower) | 108.5 KB output |
+| PDFsharp | 10.91 ms | 12.72 ms | 17.83 ms | 2.88 MB | 91.7 ops/s | 3.81x (3.81x slower) | 109.1 KB output |
 
 ---
 
@@ -149,31 +165,31 @@ End-to-end **Open all 10 source PDFs + Merge into 100-page PDF + Serialize to by
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX (Incremental) | Written / Appended Bytes |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX (Incremental)** | **0.658 ms** | 0.671 ms | 0.852 ms | 816.5 KB | **1,519 ops/s** | 1.00x (baseline) | **+1.1 KB appended** (101.1 KB total) |
-| Broadside (Incremental) | 1.28 ms | 1.67 ms | 1.74 ms | **714.0 KB** | 784.2 ops/s | 1.94x (1.94x slower) | +2.3 KB appended (102.3 KB total) |
-| PdfX (Full Rewrite) | 1.78 ms | 1.82 ms | 2.00 ms | 1.09 MB | 560.6 ops/s | 2.71x (2.71x slower) | 100.0 KB rewritten |
-| Broadside (Full Rewrite) | 2.04 ms | 2.07 ms | 2.31 ms | 873.3 KB | 490.6 ops/s | 3.10x (3.10x slower) | 101.7 KB rewritten |
-| PDFsharp (Full Rewrite) | 6.63 ms | 7.01 ms | 8.12 ms | 1.90 MB | 150.8 ops/s | 10.08x (10.08x slower) | 104.4 KB rewritten |
+| **PdfX (Incremental)** | **0.478 ms** | 0.609 ms | **1.13 ms** | **444.9 KB** | **2,091 ops/s** | 1.00x (baseline) | **+1.1 KB appended** (101.1 KB total) |
+| Broadside (Incremental) | 1.26 ms | 1.68 ms | 1.73 ms | 714.0 KB | 794.4 ops/s | 2.63x (2.63x slower) | +2.3 KB appended (102.3 KB total) |
+| Broadside (Full Rewrite) | 2.04 ms | 2.15 ms | 2.66 ms | 873.3 KB | 489.5 ops/s | 4.27x (4.27x slower) | 101.7 KB rewritten |
+| PdfX (Full Rewrite) | 2.29 ms | 3.12 ms | 2.77 ms | 891.1 KB | 437.3 ops/s | 4.78x (4.78x slower) | 100.0 KB rewritten |
+| PDFsharp (Full Rewrite) | 6.64 ms | 7.29 ms | 11.66 ms | 1.89 MB | 150.5 ops/s | 13.89x (13.89x slower) | 104.4 KB rewritten |
 
 #### 4b. Save-Only Isolation (Pre-Opened & Modified 100-page PdfX Document)
 
 | Mode | Median | Mean | P95 | Allocated | Throughput | vs Incremental | Serialization Delta |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX Incremental Save** | **0.100 ms** | 0.101 ms | 0.137 ms | **220.5 KB** | **10,030 ops/s** | 1.00x (baseline) | **+1.1 KB appended** (orig 100.0 KB copied verbatim) |
-| PdfX Full Rewrite Save | 1.55 ms | 1.57 ms | 1.67 ms | 519.8 KB | 644.2 ops/s | 15.57x (15.57x slower) | 100.0 KB re-serialized (mark-and-sweep GC + XRef rebuild) |
+| **PdfX Incremental Save** | **0.123 ms** | 0.130 ms | **0.186 ms** | **208.5 KB** | **8,137 ops/s** | 1.00x (baseline) | **+1.1 KB appended** (orig 100.0 KB copied verbatim) |
+| PdfX Full Rewrite Save | 1.66 ms | 1.82 ms | 2.33 ms | 557.1 KB | 601.7 ops/s | 13.52x (13.52x slower) | 100.0 KB re-serialized (mark-and-sweep GC + XRef rebuild) |
 
 ---
 
 ### 5. Content-Stream Redaction & Fake-Redaction Audit (50-page PII Document)
 
-Audit & permanently excise 150 regex PII matches (100 SSNs + 50 emails) across 50 pages (`PiiAndFakeRedaction50Pages`), plus detect 10 planted "fake redactions" (opaque black rectangles drawn over surviving text runs). Both PdfX and Broadside are verified post-save to ensure zero surviving PII text remains extractable.
+Audit & permanently excise 150 regex PII matches (100 SSNs + 50 emails) across 50 pages (`PiiAndFakeRedaction50Pages`), plus detect 10 planted "fake redactions" (opaque black rectangles drawn over surviving text runs). Both PdfX and Broadside perform **glyph/sub-run-level excision** (preserving surrounding non-sensitive text in the same operator) and are verified post-save to ensure zero surviving PII text remains extractable.
 
 | Library / Operation | Median | Mean | P95 | Allocated | Throughput | vs PdfX (PII Redact + Save) | Verified Findings / Redactions |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX (Fake-Redaction Audit)** | **4.67 ms** | 5.53 ms | 8.22 ms | **5.41 MB** | **214.3 ops/s** | 0.27x (3.73x faster) | 10 leaks caught (10 dark rects) |
-| **PdfX (PII Redact + Save)** | **17.41 ms** | 17.18 ms | 25.14 ms | **7.09 MB** | **57.4 ops/s** | 1.00x (baseline) | 150 PII runs excised |
-| PdfX (Audit + PII Redact + Save) | 17.82 ms | 18.83 ms | 23.64 ms | 12.27 MB | 56.1 ops/s | 1.02x (1.02x slower) | 10 leaks + 150 PII runs excised |
-| Broadside (PII Redact + Save) | 120.5 ms | 116.8 ms | 133.9 ms | 26.80 MB | 8.30 ops/s | 6.92x (6.92x slower) | 2,800 glyphs excised |
+| **PdfX (Fake-Redaction Audit)** | **9.68 ms** | 9.78 ms | **11.68 ms** | **6.80 MB** | **103.3 ops/s** | 0.24x (4.21x faster) | 10 leaks caught (10 dark rects) |
+| **PdfX (PII Redact + Save)** | **40.78 ms** | 41.96 ms | **50.00 ms** | **20.22 MB** | **24.5 ops/s** | 1.00x (baseline) | 150 PII sub-runs excised |
+| PdfX (Audit + PII Redact + Save) | 50.03 ms | 50.87 ms | 58.84 ms | 26.87 MB | 20.0 ops/s | 1.23x (1.23x slower) | 10 leaks + 150 PII sub-runs excised |
+| Broadside (PII Redact + Save) | 114.8 ms | 122.2 ms | 154.8 ms | 26.80 MB | 8.71 ops/s | 2.81x (2.81x slower) | 2,800 glyphs excised |
 
 ---
 
@@ -183,8 +199,8 @@ Generate a ~50-page report consisting of 10 sections, each with a heading, intro
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX.Layout | Pages & Output Size |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX.Layout** | **38.16 ms** | 38.88 ms | 50.08 ms | **7.04 MB** | **26.2 ops/s** | 1.00x (baseline) | 50 pages, 111.3 KB (Standard-14) |
-| Broadside.Layout (Untagged) | 484.5 ms | 488.1 ms | 538.0 ms | 69.70 MB | 2.06 ops/s | 12.70x (12.70x slower) | 48 pages, 150.7 KB (Flow layout) |
+| **PdfX.Layout** | **30.77 ms** | 31.13 ms | **37.98 ms** | **6.85 MB** | **32.5 ops/s** | 1.00x (baseline) | 50 pages, 111.3 KB (Standard-14) |
+| Broadside.Layout (Untagged) | 495.3 ms | 509.6 ms | 569.5 ms | 69.70 MB | 2.02 ops/s | 16.10x (16.10x slower) | 48 pages, 150.7 KB (Flow layout) |
 
 ---
 
@@ -194,71 +210,31 @@ Unlock a Standard Security Handler V=4, R=4, AES-128 encrypted 20-page PDF with 
 
 | Library | Median | Mean | P95 | Allocated | Throughput | vs PdfX | Scope / Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **PdfX** | **0.478 ms** | 0.492 ms | 0.542 ms | 273.1 KB | **2,092 ops/s** | 1.00x (baseline) | Eager full-doc decrypt + p1 text |
-| PDFsharp | 1.02 ms | 1.13 ms | 1.80 ms | **263.6 KB** | 984.3 ops/s | 2.13x (2.13x slower) | Decrypt + inspect (no text extractor) |
-| Broadside | 1.14 ms | 1.39 ms | 2.19 ms | 590.9 KB | 879.1 ops/s | 2.38x (2.38x slower) | Lazy decrypt + p1 text |
-| PdfPig | 1.77 ms | 1.80 ms | 2.05 ms | 1.06 MB | 565.9 ops/s | 3.70x (3.70x slower) | Lazy decrypt + p1 text |
+| **PdfX** | **0.562 ms** | 0.588 ms | **0.741 ms** | **245.8 KB** | **1,778 ops/s** | 1.00x (baseline) | Full-doc decrypt + p1 text |
+| PDFsharp | 0.914 ms | 1.16 ms | 2.19 ms | 263.6 KB | 1,094 ops/s | 1.62x (1.62x slower) | Decrypt + inspect (no text extractor) |
+| Broadside | 1.12 ms | 1.33 ms | 2.36 ms | 590.9 KB | 894.5 ops/s | 1.99x (1.99x slower) | Lazy decrypt + p1 text |
+| PdfPig | 1.48 ms | 1.54 ms | 1.78 ms | 1.06 MB | 673.8 ops/s | 2.64x (2.64x slower) | Lazy decrypt + p1 text |
 
 ---
 
-## Honest Analysis: Where PdfX Loses & Where PdfX Wins
+## Honest Analysis: Remaining Trade-Offs, Losses & Scope Caveats
 
-### Where PdfX Loses (and Why)
+Even after fixing the lazy-parsing bottleneck, there are still places where PdfX loses or trades speed against deeper feature scope:
 
-1. **Binary-Heavy / Scanned PDF Inspection (`1d`: 10 pages + 4 MB stream) — Major Loss**
-   - **Result:** Broadside (`0.363 ms`, `40.6 KB`) is **5.76x faster** and allocates **198x less memory** than PdfX (`2.09 ms`, `8.05 MB`). PdfPig (`0.483 ms`, `84.2 KB`) is **4.33x faster** and allocates **96x less memory**. Even PDFsharp (`1.35 ms`, `4.08 MB`) beats PdfX by 1.55x on speed and 2x on memory.
-   - **Root cause:** `PdfDocument.Open` in [PdfDocument.cs](../src/PdfX.Core/Document/PdfDocument.cs#L86-L111) makes two eager full-file allocations:
-     1. It calls `parser.ParseAll()`, which eagerly resolves every indirect object in the XRef table — including copying the 4 MB binary stream into a `byte[]` even though the caller only asked for `PageCount` and `Title`.
-     2. It copies the entire input span via `_originalBytes = pdfBytes.ToArray()` (another 4 MB) up front so that `Save(Incremental = true)` can later preserve original bytes.
-   - **Impact:** On multi-megabyte scanned PDFs or PDFs with large embedded attachments, if you only need metadata, page counts, or to touch a single page, **Broadside and PdfPig are dramatically better choices today**.
+1. **Full Rewrite of a 100-Page PDF (`4a` Full Rewrite) — Slight Loss to Broadside**
+   - **Result:** `Broadside (Full Rewrite)` (`2.04 ms`, `873.3 KB`) edges out `PdfX (Full Rewrite)` (`2.29 ms`, `891.1 KB`) by **1.12x on latency** and **2% on memory**.
+   - **Why:** When rewriting all 100 pages non-incrementally, PdfX resolves every reachable indirect object on demand through `TryGetObject` and runs a mark-and-sweep reachability pass plus deterministic dictionary key sorting. (For edits on existing PDFs, PdfX's `Incremental = true` path at `0.478 ms` / `444.9 KB` is **4.8x faster**.)
 
-2. **Managed Memory Footprint Across Structural Read/Write Workloads (`1a`–`1c`, `3`, `4`)**
-   - **Result:** **Broadside allocates less managed memory than PdfX on every Parse & Inspect size** (`40.6 KB` vs `67.1 KB` at 10p; `311.3 KB` vs `556.5 KB` at 100p; `719.4 KB` vs `1.27 MB` at 250p), on **10 × 10-page Merge** (`1.35 MB` vs `1.57 MB`), and on **100-page Incremental Save** (`714.0 KB` vs `816.5 KB`). **PdfPig** also allocates less than PdfX on 100p and 250p Parse & Inspect (`501.3 KB` and `1.11 MB`).
-   - **Root cause:** Beyond eager parsing and `_originalBytes`, `PdfPageOperations.Merge` deep-clones every reachable indirect object (`CloneGraph`) and copies each stream's `RawBytes.ToArray()`, whereas Broadside streams raw object payloads lazily out of the source backing memory.
+2. **Glyph-Level Redaction Cost vs. Whole-Run Excision (`5`)**
+   - Upgrading `PdfRedactor` from whole-run excision (`17.41 ms`, `7.09 MB`) to true **glyph-boundary sub-run splitting** (`40.78 ms`, `20.22 MB`) and glyph-level fake-redaction auditing (`4.67 ms` → `9.68 ms`) increased per-glyph bookkeeping allocations. While PdfX remains **2.81x faster and 25% leaner than Broadside** (`114.8 ms`, `26.80 MB`), pooling per-glyph buffers (`ArrayPool` / struct lists) is a straightforward future win.
+   - Note also: Broadside's redactor additionally sanitizes overlapping vector graphics paths and image regions clipped by redaction boxes; PdfX currently targets text glyphs, `/Redact` annotations, metadata, AcroForm values, annotations, bookmarks, and `/PieceInfo`.
 
-3. **P95 Tail Latency on 250-page Parse (`1c`)**
-   - **Result:** While PdfX leads median latency (`4.65 ms` vs PDFsharp `6.29 ms` and Broadside `7.14 ms`), **PDFsharp delivers a tighter P95** (`6.63 ms` vs PdfX `10.33 ms`) because PdfX's eager `1.27 MB` per-open allocation triggers more frequent GC cycles under sustained single-thread pressure.
+3. **Declarative Layout Scope Difference (`6`)**
+   - `PdfX.Layout`'s **16.1x speedup** (`30.77 ms` vs `495.3 ms`) and **10.2x lower memory** (`6.85 MB` vs `69.70 MB`) reflect a narrower layout scope, not feature parity. `PdfX.Layout` is a single-pass, Standard-14 (Helvetica) line-wrapper and table generator with no TrueType font embedding/subsetting, complex script shaping, BiDi, hyphenation, or PDF/UA structure tagging. `Broadside.Layout` is a full typographic flow engine doing significantly deeper layout and font work.
 
-4. **Important Scope Differences Where Faster Numbers Reflect Narrower Feature Scope**
-   - **Declarative Layout (`6`):** PdfX.Layout's 12.7x speedup (`38.16 ms` vs `484.5 ms`) and 9.9x lower allocations (`7.04 MB` vs `69.70 MB`) reflect a deliberate architectural split, not apples-to-apples feature parity. `PdfX.Layout` is a single-pass, Standard-14 (Helvetica) line-wrapper and table generator with no TrueType font embedding/subsetting, complex script shaping, BiDi, hyphenation, or PDF/UA structure tagging. `Broadside.Layout` is a full typographic flow engine doing significantly deeper layout and font work.
-   - **Redaction (`5`):** PdfX's 6.92x speedup (`17.41 ms` vs `120.5 ms`) reflects **text-run-level excision** (`Tj`/`TJ` operators matching a regex are excised and replaced as runs), whereas Broadside performs **glyph-level geometric redaction** (computing exact quad-point bounds and splitting partial runs, excising 2,800 individual glyphs with full graphics/annotation sanitization). If a single `Tj` operator contains both non-sensitive prose and a mid-run PII token, PdfX excises the whole run while Broadside splits at glyph boundaries.
-
----
-
-### Where PdfX Wins (and Why)
-
-1. **Text Extraction Throughput & Memory Efficiency (`2`)**
-   - **Result:** `36.95 ms` (**1,353 pages/sec**, `11.36 MB`) for 50 pages (~204k chars) — **2.64x faster** and **7.4x less memory than PdfPig** (`97.37 ms`, `84.59 MB`), and **3.07x faster** and **4.0x less memory than Broadside** (`113.6 ms`, `45.53 MB`).
-   - **Why:** `PdfLexer` operates directly on `ReadOnlySpan<byte>` without intermediate token objects, and `PdfTextInterpreter` emits decoded `PdfTextRun` records instead of allocating one heap object per character (unlike PdfPig's per-glyph `Letter` model).
-
-2. **Incremental Save Latency & Minimal Appended Delta (`4a` & `4b`)**
-   - **Result:** End-to-end 1-page stamp + incremental save on a 100-page PDF runs in **`0.658 ms`** (`1,519 ops/s`) — **1.94x faster than Broadside Incremental** (`1.28 ms`), **2.71x faster than PdfX Full Rewrite** (`1.78 ms`), and **10.1x faster than PDFsharp** (`6.63 ms`) — appending just **`+1.1 KB`** (less than half Broadside's `+2.3 KB`).
-   - In save-only isolation (`4b`), PdfX Incremental Save takes **`0.100 ms`** (`10,030 ops/s`, `220.5 KB`) vs **`1.55 ms`** for Full Rewrite (**15.6x faster**), copying the original `100.0 KB` verbatim so prior digital signatures remain cryptographically intact.
-
-3. **Document Merge Throughput (`3`)**
-   - **Result:** `2.42 ms` (`412.7 ops/s`) to open, merge, and serialize 10 × 10-page PDFs (100 pages total) — **1.64x faster than Broadside** (`3.97 ms`) and **4.32x faster than PDFsharp** (`10.46 ms`), while preserving nested outline trees, AcroForm field collision renaming, OCG layers, and embedded attachments.
-
-4. **Built-In Fake-Redaction Security Auditing (`5`)**
-   - **Result:** `PdfRedactor.AuditFakeRedactions` inspects all 50 pages for opaque dark rectangles painted over surviving text in **`4.67 ms`** (`214 docs/sec`, `5.41 MB`), reliably catching all 10 planted leaks. None of the other benchmarked libraries ship a built-in covered-text security auditor.
-
-5. **AES-128 Decryption (`7`)**
-   - **Result:** `0.478 ms` (`2,092 ops/s`, `273.1 KB`) — **2.13x faster than PDFsharp**, **2.38x faster than Broadside**, and **3.70x faster than PdfPig**, even though PdfX eagerly decrypts all 20 pages up front while Broadside and PdfPig decrypt lazily.
-
-6. **Lightweight Server & WebAssembly (`NetWasm`) Report Generation (`6`)**
-   - **Result:** `38.16 ms` (`7.04 MB`, `111.3 KB` PDF output) for a 50-page, 1,580-row multi-table report with zero reflection, zero native dependencies, and full `net10.0-netwasm` compatibility.
-
----
-
-## Concrete Optimization Targets Revealed by This Suite
-
-Publishing honest losses directly informs what to optimize next in `PdfX.Core`:
-
-1. **Lazy Object Loading & Zero-Copy Stream Slices (fixes `1d` and cuts `1a`–`1c`, `4` allocations):**
-   `PdfParser` already implements on-demand `ResolveObject(int objNum)`, yet `PdfDocument.Open` calls `ParseAll()` eagerly and clones `_originalBytes = pdfBytes.ToArray()`. Keeping the caller's `ReadOnlyMemory<byte>` (or slicing stream payloads lazily as `ReadOnlyMemory<byte>`) and resolving objects on demand will bring `1d` binary-heavy parse memory from `8.05 MB` down toward `< 100 KB`.
-2. **Cached Page Tree (`GetPageRefs()`):**
-   Currently `PdfDocument.PageCount` and `GetPageContentBytes(int)` traverse `/Pages` on every call; caching the flattened page list (invalidated on page mutations) eliminates redundant tree walks in tight page loops.
-3. **Zero-Copy Stream Transfer in `PdfPageOperations.Merge`:**
-   Sharing immutable `ReadOnlyMemory<byte>` stream buffers instead of `stm.RawBytes.ToArray()` in `CloneGraph` will close the 16% allocation gap with Broadside on Merge (`3`).
+4. **Remaining Optimization Opportunities**
+   - **Pooled glyph buffers in `PdfRedactor`:** Replacing per-glyph `byte[]` slices with `(int Start, int Length)` offsets into the raw token buffer can cut redaction allocations by ~50%.
+   - **Fast-path full-rewrite dictionary sorting:** Avoiding transient LINQ/list allocations when sorting dictionary keys during full rewrites will close the small 12% full-rewrite gap with Broadside.
 
 ---
 
@@ -266,4 +242,4 @@ Publishing honest losses directly informs what to optimize next in `PdfX.Core`:
 
 - **Synthetic vs. real-world PDFs:** Deterministic generated fixtures use clean Standard-14 Type1 fonts, Flate streams, and classic XRef tables. Real-world enterprise PDFs frequently contain subsetted TrueType/CFF/Type0 CJK fonts, large `ToUnicode` CMaps, deep Form XObject trees, PDF 1.5+ compressed `/ObjStm` & `/XRef` streams, JPEG2000/JBIG2 images, and damaged cross-reference tables. Performance ratios can shift substantially on messy corpora.
 - **Single-threaded execution:** All measurements run single-threaded on one Windows x64 laptop with Server GC. Concurrent multi-tenant server throughput, GC pause behavior under memory pressure, and WebAssembly (`NetWasm`) AOT performance are not measured here.
-- **Prerelease comparison target:** `Broadside 1.1.0-rc.2` is a release candidate and `PdfX 0.8.0-preview.1` is a preview release; both libraries are actively evolving and future versions should be re-benchmarked using the command at the top of this document.
+- **Prerelease comparison target:** `Broadside 1.1.0-rc.2` is a release candidate and `PdfX 0.8.0-preview.1+` is on `main`; both libraries are actively evolving and future versions should be re-benchmarked using the command at the top of this document.
