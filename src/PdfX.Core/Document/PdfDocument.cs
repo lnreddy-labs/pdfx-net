@@ -112,7 +112,7 @@ public sealed class PdfDocument : IDisposable
         var catalogRef = doc.AddObject(catalog);
 
         var info = new PdfDictionary();
-        info.SetString("Producer", "PdfX NetWasm Engine 0.7");
+        info.SetString("Producer", "PdfX Engine 0.9");
         var infoRef = doc.AddObject(info);
 
         doc.Trailer["Root"] = catalogRef;

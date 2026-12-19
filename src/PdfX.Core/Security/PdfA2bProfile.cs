@@ -79,7 +79,7 @@ public static class PdfA2bProfile
         string? subject = Coalesce(options.Subject, info.GetString("Subject"));
         string? keywords = Coalesce(options.Keywords, info.GetString("Keywords"));
         string? creator = Coalesce(options.Creator, info.GetString("Creator")) ?? "PdfX";
-        string? producer = Coalesce(options.Producer, info.GetString("Producer")) ?? "PdfX NetWasm Engine 0.7";
+        string? producer = Coalesce(options.Producer, info.GetString("Producer")) ?? "PdfX Engine 0.9";
 
         DateTimeOffset nowUtc = TruncateToSeconds(DateTimeOffset.UtcNow);
         DateTimeOffset createDate = TruncateToSeconds(options.CreateDate ?? TryParseOrDefault(info.GetString("CreationDate"), nowUtc));

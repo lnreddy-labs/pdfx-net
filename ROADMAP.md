@@ -17,21 +17,21 @@ This roadmap outlines the planned evolution of PdfX toward a stable `1.0.0` rele
 - Real-world PDF compatibility corpus, SharpFuzz harness, and corpus CI.
 - Tag-triggered release pipeline for NuGet, npm (`@pdfx/wasm` with provenance), and NativeAOT CLI binaries with `SHA256SUMS`.
 
-## `v0.9.0-preview.1` (In Progress on `main`)
-- **AES-256 Encryption Writing & Reading (Revision 6):** Completed — full ISO 32000-2 Algorithm 2.B, `/U`, `/UE`, `/O`, `/OE`, `/Perms` verification, and `AESV3` writing + user/owner password unlock.
-- **Compressed Object Streams (`/ObjStm`) & XRef Streams Writing:** Completed — PDF 1.5+ `/Type /ObjStm` + `/Type /XRef` (PNG Up Predictor 12 + `FlateDecode`) serialization with strict §7.5.7 exclusion rules.
-- **Long-Term Validation (PAdES-LTV) & RFC 3161 Timestamps:** Completed — Document Security Store (`/DSS` + `/VRI`), RFC 3161 `TimeStampReq`/`TimeStampResp`/`TSTInfo`, embedded `id-aa-signatureTimeStampToken` (`PAdES-B-T`), and incremental `/DocTimeStamp` (`ETSI.RFC3161`, `PAdES-B-LTA`).
-- **CI-Enforced ISO 32000-2 Conformance Map & Benchmarks:** Completed — `docs/conformance/iso-32000-2.md` verified by `ConformanceMapTests` and reproducible `benchmarks/PdfX.Benchmarks` suite (`docs/benchmarks.md`).
-- **Lazy Parsing & Zero-Copy Streams:** Completed — on-demand XRef object loading, `ReadOnlyMemory<byte>` zero-copy stream slicing, and cached page tree (cutting 4 MB binary-heavy parse from `8.05 MB` to `27.1 KB`).
-- **Expanded Redaction Coverage & Glyph-Level Excision:** Completed — glyph/sub-run-boundary excision (preserving surrounding prose & CID glyph bytes), `/Subtype /Redact` annotation application, and opt-in annotation, AcroForm `/V`, outline, and page `/PieceInfo` scrubbing.
-- **CI Independent `qpdf` v0.9 Oracles & `pdfx optimize`:** Completed — `pdfx optimize --objstm` / `pdf_optimize`, env-var password flags, and CI `qpdf --check` verification of `/ObjStm`, AES-256 R6 (user + owner), and CAdES signatures.
-- **Richer Layout Primitives:** Planned — TrueType font embedding/subsetting, vector paths, SVG subset import, PNG/Flate images, multi-column flow, and page-number expressions in `PdfX.Layout`.
+## `v0.9.0-preview.1` (Current)
+- **AES-256 Encryption Writing & Reading (Revision 6):** Full ISO 32000-2 Algorithm 2.B, `/U`, `/UE`, `/O`, `/OE`, `/Perms` verification, and `AESV3` writing + user/owner password unlock.
+- **Compressed Object Streams (`/ObjStm`) & XRef Streams Writing:** PDF 1.5+ `/Type /ObjStm` + `/Type /XRef` (PNG Up Predictor 12 + `FlateDecode`) serialization with strict §7.5.7 exclusion rules and `pdfx optimize --objstm`.
+- **Long-Term Validation (PAdES-LTV) & RFC 3161 Timestamps:** Document Security Store (`/DSS` + `/VRI`), RFC 3161 `TimeStampReq`/`TimeStampResp`/`TSTInfo`, embedded `id-aa-signatureTimeStampToken` (`PAdES-B-T`), and incremental `/DocTimeStamp` (`ETSI.RFC3161`, `PAdES-B-LTA`).
+- **Lazy Parsing, Zero-Copy Streams & Perf Polish:** On-demand XRef object loading, `ReadOnlyMemory<byte>` zero-copy stream slicing, zero-LINQ `PdfWriter`, and pooled glyph-level `PdfRedactor` (cutting 4 MB binary parse from `8.05 MB` to `27.1 KB` and 50p glyph redaction from `20.22 MB` to `4.07 MB`).
+- **Glyph-Level Redaction, Surface Scrubbing & `/Subtype /Redact`:** Sub-run glyph-boundary excision preserving surrounding prose & CID glyph bytes, ISO §12.5.6.23 `/Subtype /Redact` application, and opt-in annotation, AcroForm `/V`/`/AP`, outline, and page `/PieceInfo` scrubbing.
+- **TrueType (`CIDFontType2`) Font Embedding & Subsetting:** Full SFNT parser, recursive composite-glyph subsetting (`ABCDEF+` tag, verified checksums), `/FontFile2`, and `/ToUnicode` CMap generation.
+- **PDF/UA-1 Tagging, Validator & Richer Layout Primitives:** `/StructTreeRoot`, `/ParentTree`, `/MarkInfo`, `/Lang`, `BDC`/`EMC`, `/Artifact`, zero-reflection `PdfUa1Validator`, PNG/Flate (`/SMask` alpha) & Raw RGB image embedding, vector primitives, and multi-column flow.
+- **PdfX Studio v0.9 (NetWasm) & CI Oracles:** Upgraded `@pdfx/wasm` & `demo/` (Live `/ObjStm` Optimizer, Glyph-Level Redactor, AES-256 R6 Vault, Signature/DSS Inspector), CI-enforced ISO 32000-2 conformance map (99 `Done`), expanded 22-specimen real-world corpus, and `qpdf --check` v0.9 CI oracles.
 
-## `v1.0.0` (General Availability)
+## `v1.0.0` (General Availability — Planned)
 - Public API freeze and SemVer stability guarantees for `PdfX.Core` and `PdfX.Layout`.
-- Expanded PDF/A-2b and PDF/UA-1 accessibility tagging support.
-- Continuous fuzzing and expanded real-world PDF corpus regression suite with zero known crashers.
-- Stable NuGet, npm, and NativeAOT CLI releases.
+- Wire `PdfTrueTypeEmbedder` directly into `PdfX.Layout` for out-of-the-box Unicode/CJK `veraPDF` PDF/A-2b + PDF/UA-1 generation.
+- Public third-party corpus testing (veraPDF, `qpdf`, PDF.js, Arlington ISO 32000-2 test suites) with zero known crashers.
+- Stable NuGet, npm (`@pdfx/wasm`), and NativeAOT CLI releases.
 
 ## Non-Goals
 - **Pixel-Exact Page Rasterization / Interactive Viewer:** PdfX focuses on structural PDF inspection, manipulation, redaction, signing, compliance, and declarative composition—not rendering PDF pages to bitmaps. For browser or desktop page rendering, pair PdfX with PDF.js, PDFium, or Skia.

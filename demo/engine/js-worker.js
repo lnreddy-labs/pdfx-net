@@ -612,7 +612,7 @@ function mergePdfs(byteArrays, opts = {}) {
 
   return buildPdfFromPages(
     allPages,
-    { title: "Lossless Merged Packet", producer: "PdfX NetWasm Engine 0.7" },
+    { title: "Lossless Merged Packet", producer: "PdfX Engine 0.9" },
     { bookmarks, layers, attachments }
   );
 }

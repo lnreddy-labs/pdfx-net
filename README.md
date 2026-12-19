@@ -37,7 +37,7 @@ dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o art
 
 ---
 
-## Feature Status Matrix (`v0.8.0-preview.1`)
+## Feature Status Matrix (`v0.9.0-preview.1`)
 
 | Capability | Status | Notes |
 | --- | --- | --- |
@@ -50,10 +50,11 @@ dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o art
 | AcroForms | Available | List fields, fill text/choice/checkbox values, optional flattening |
 | Encryption & Decryption | Available | Decrypts RC4-40/128, AES-128, AES-256 (R5 & R6); encrypts AES-256 Revision 6 (ISO 32000-2 Algorithm 2.B + `/Perms`), AES-128, and RC4-128 |
 | Digital Signatures (CMS / PAdES-LTV) | Available | Prepare `/ByteRange`, local PFX signing, external CMS embedding, RFC 3161 timestamps (`PAdES-B-T` & `/DocTimeStamp`), incremental `/DSS` + `/VRI` LTV (`PAdES-B-LT`/`B-LTA`), and verification |
-| PDF/A-2b Compliance | Available | `OutputIntent` with sRGB ICC profile, XMP metadata, built-in validator, and `veraPDF` CI checks |
-| Declarative Layout (`compose`) | Available | Fluent C# API and JSON `DocumentSpec` compiler with auto-paginating tables and repeating headers |
-| CLI & Sandboxed MCP Server | Available | Single-binary NativeAOT CLI, `--root` path sandbox, `--script` batch runner, `--mcp --compact` stdio server |
-| Zero-Upload NetWasm Worker | Available | Browser Web Worker (`@pdfx/wasm`) powering PdfX Studio |
+| PDF/A-2b & PDF/UA-1 Compliance | Available | PDF/A-2b (`OutputIntent` + sRGB ICC, XMP, built-in validator, `veraPDF` CI) + PDF/UA-1 tagging (`/StructTreeRoot`, `/ParentTree`, `/MarkInfo`, `/Lang`, `BDC`/`EMC`, `/Artifact`) & built-in `PdfUa1Validator` |
+| TrueType Font Embedding & Subsetting | Available | Full SFNT parser (`cmap` 4/12, `glyf`, `loca`, `hmtx`, `OS/2`), composite-glyph subsetting (`ABCDEF+` tag), `Type0`/`CIDFontType2` + `/FontFile2` + `/ToUnicode` CMap |
+| Declarative Layout (`compose`) | Available | Fluent C# API and JSON `DocumentSpec` compiler with auto-paginating tables, PNG/JPEG images (`/SMask` alpha), vector primitives, multi-column flow, and opt-in PDF/UA-1 tagging |
+| CLI & Sandboxed MCP Server | Available | Single-binary NativeAOT CLI (`optimize --objstm`, `encrypt --algorithm aes256`, `sign`, `redact`, `compose`), `--root` path sandbox, `--script` batch runner, `--mcp --compact` stdio server |
+| Zero-Upload NetWasm Worker | Available | Browser Web Worker (`@pdfx/wasm`) powering PdfX Studio (Redaction, `/ObjStm` Optimizer, AES-256 R6 Vault, Signature/DSS Inspector) |
 | Page Rasterization (PDF to PNG) | Non-goal | Use PDF.js, PDFium, or Skia for pixel rendering |
 
 ---
