@@ -1,7 +1,7 @@
 {
   "name": "@pdfx/wasm",
-  "version": "0.8.0-preview.1",
-  "description": "Zero-upload, reflection-free NetWasm PDF engine with incremental saves, fake-redaction auditing, lossless merge, font/security inspection, AcroForms, and layout generation.",
+  "version": "0.9.0-preview.1",
+  "description": "Zero-upload, reflection-free NetWasm PDF engine with /ObjStm compact optimizer, glyph-level sub-run redaction, ISO 32000-2 AES-256 R6 vault, PAdES /DSS LTV inspector, incremental saves, fake-redaction auditing, lossless merge, AcroForms, and layout generation.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -27,6 +27,11 @@
     "redaction",
     "fake-redaction-audit",
     "incremental-save",
+    "objstm",
+    "aes-256",
+    "pades",
+    "ltv",
+    "dss",
     "acroform",
     "zero-upload",
     "web-worker"

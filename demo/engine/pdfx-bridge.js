@@ -149,6 +149,48 @@ export class PdfXBridge {
     return this._callJs("prepareExternalSign", { pdfBytes, options });
   }
 
+  async inspectSignaturesAndDss(pdfBytes) {
+    if (this.mode === "netwasm")
+      return this._timed(async () => JSON.parse(await this.netwasmWorker.InspectSignaturesAndDss(pdfBytes)));
+    return this._callJs("inspectSignaturesAndDss", { pdfBytes });
+  }
+
+  async optimizePdf(pdfBytes, options = {}) {
+    const useObjectStreams = options.useObjectStreams ?? true;
+    const useXRefStream = options.useXRefStream ?? true;
+    if (this.mode === "netwasm") {
+      return this._timed(async () => {
+        const raw = JSON.parse(await this.netwasmWorker.OptimizePdf(pdfBytes, useObjectStreams, useXRefStream));
+        return { ...raw, pdfBytes: base64ToBytes(raw.pdfBase64) };
+      });
+    }
+    return this._callJs("optimizePdf", { pdfBytes, useObjectStreams, useXRefStream });
+  }
+
+  async encryptAes256(pdfBytes, userPassword, ownerPassword = "", encryptMetadata = true) {
+    if (this.mode === "netwasm") {
+      return this._timed(async () => {
+        const raw = JSON.parse(
+          await this.netwasmWorker.EncryptAes256(pdfBytes, userPassword, ownerPassword, encryptMetadata)
+        );
+        return { ...raw, pdfBytes: base64ToBytes(raw.pdfBase64) };
+      });
+    }
+    return this._callJs("encryptAes256", { pdfBytes, userPassword, ownerPassword, encryptMetadata });
+  }
+
+  async unlockPdf(pdfBytes, password) {
+    if (this.mode === "netwasm") {
+      return this._timed(async () => {
+        const raw = JSON.parse(await this.netwasmWorker.UnlockPdfDetailed(pdfBytes, password));
+        return { ...raw, pdfBytes: base64ToBytes(raw.pdfBase64) };
+      });
+    }
+    return this._callJs("unlockPdf", { pdfBytes, password });
+  }
+
   generateSampleAcroForm() { return this._callJs("generateSampleAcroForm", {}); }
   generateFakeRedactedSample() { return this._callJs("generateFakeRedactedSample", {}); }
+  generateMidSentencePiiSample() { return this._callJs("generateMidSentencePiiSample", {}); }
+  generateSignedDssSample() { return this._callJs("generateSignedDssSample", {}); }
 }

@@ -1,4 +1,4 @@
-package pdfx:engine@0.7.0;
+package pdfx:engine@0.9.0;
 
 /// Portable WASI 0.3 Component Interface for Rust, Python, Go, and Edge Workers.
 interface operations {
@@ -10,8 +10,12 @@ interface operations {
     fill-forms: func(pdf-bytes: list<u8>, fill-json: string) -> list<u8>;
     render-layout-json: func(spec-json: string) -> list<u8>;
     prepare-external-sign: func(pdf-bytes: list<u8>, sign-json: string) -> string;
+    inspect-signatures-and-dss: func(pdf-bytes: list<u8>) -> string;
+    optimize-pdf: func(pdf-bytes: list<u8>, use-object-streams: bool, use-xref-stream: bool) -> string;
     encrypt-pdf: func(pdf-bytes: list<u8>, encrypt-json: string) -> list<u8>;
+    encrypt-aes256: func(pdf-bytes: list<u8>, user-password: string, owner-password: string, encrypt-metadata: bool) -> string;
     unlock-pdf: func(pdf-bytes: list<u8>, password: string) -> list<u8>;
+    unlock-pdf-detailed: func(pdf-bytes: list<u8>, password: string) -> string;
 }
 
 world pdfx-component {
