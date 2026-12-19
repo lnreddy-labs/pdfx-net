@@ -1,7 +1,12 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using PdfX.Core.Document;
+using PdfX.Core.IO;
+using PdfX.Core.Security;
+using PdfX.Core.Syntax;
 
 namespace PdfX.Tests.Fixtures;
 
@@ -31,6 +36,8 @@ public static class RealWorldPdfFactory
         0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
     ];
 
+    private static readonly Lazy<RealWorldPdfSample> CachedPadesLtvSample = new(BuildPadesLtvDocument);
+
     public static IReadOnlyList<RealWorldPdfSample> CreateAll() =>
     [
         CreatePdf15XRefStreamAndObjStm(),
@@ -48,7 +55,13 @@ public static class RealWorldPdfFactory
         CreateDamagedMissingStartXRef(),
         CreateDamagedTruncatedFile(),
         CreateDamagedGarbagePrefix(),
-        CreateDamagedWrongStreamLength()
+        CreateDamagedWrongStreamLength(),
+        CreatePdf20EncryptedAes256R6(),
+        CreateMultiObjStmPngUpPredictorXRef(),
+        CreatePadesLtvDocument(),
+        CreateMessyRedactionDocument(),
+        CreateDamagedObjStmAndBrokenXRef(),
+        CreateNestedFormXObjectCtmAndMultiContents()
     ];
 
     public static RealWorldPdfSample CreatePdf15XRefStreamAndObjStm()
@@ -473,6 +486,389 @@ public static class RealWorldPdfFactory
             ExpectedMinPages: 0);
     }
 
+    /// <summary>
+    /// 1. PDF 2.0 AES-256 Revision 6 (V=5, R=6) encrypted document with user + owner passwords,
+    /// ISO 32000-2 /Perms verification block, and /EncryptMetadata false (cleartext XMP /Metadata).
+    /// </summary>
+    public static RealWorldPdfSample CreatePdf20EncryptedAes256R6()
+    {
+        const string xmpXml =
+            "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>" +
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><dc:title>Visible PDF 2.0 XMP</dc:title></x:xmpmeta>" +
+            "<?xpacket end=\"w\"?>";
+
+        using var doc = PdfDocument.Create();
+        doc.SetMetadata(new PdfMetadata
+        {
+            Title = "PDF 2.0 AES-256 Corpus Specimen",
+            Author = "PdfX Corpus Factory"
+        });
+        doc.AddBlankPage();
+        doc.SetPageContentBytes(
+            0,
+            Ascii("BT /F1 12 Tf 72 720 Td (Classified PDF 2.0 AES-256 R6 Payload) Tj ET\n"),
+            compress: true);
+
+        var metaStream = new PdfStream(new PdfDictionary(), Encoding.UTF8.GetBytes(xmpXml));
+        metaStream.Dictionary.SetName("Type", "Metadata");
+        metaStream.Dictionary.SetName("Subtype", "XML");
+        metaStream.Dictionary.SetInt("Length", metaStream.RawBytes.Length);
+        doc.Catalog!["Metadata"] = doc.AddObject(metaStream);
+
+        PdfSecurityHandler.EncryptDocumentAes256(
+            doc,
+            userPassword: "user256",
+            ownerPassword: "owner256",
+            permissions: -4,
+            encryptMetadata: false);
+
+        byte[] bytes = doc.ToArray(new PdfSaveOptions { Version = "2.0" });
+        return new RealWorldPdfSample(
+            "pdf20_encrypted_aes256_r6",
+            bytes,
+            IsEncrypted: true,
+            ExpectedMinPages: 1,
+            ExpectedTextHint: "Classified PDF 2.0 AES-256 R6 Payload");
+    }
+
+    /// <summary>
+    /// 2. Multi-page PDF 1.7 with 3 separate /Type /ObjStm streams, bookmarks (/Outlines),
+    /// AcroForm fields, Flate content streams, and a /Type /XRef stream encoded with PNG Up Predictor 12.
+    /// </summary>
+    public static RealWorldPdfSample CreateMultiObjStmPngUpPredictorXRef()
+    {
+        using var ms = new MemoryStream();
+        WriteAscii(ms, "%PDF-1.7\n");
+        ms.Write(BinaryHeaderComment);
+
+        // Uncompressed indirect streams: 11, 12, 13 (page content streams)
+        byte[] c1 = FlateCompress(Ascii("BT /F1 12 Tf 72 720 Td (Multi-ObjStm Page 1) Tj ET\n"));
+        byte[] c2 = FlateCompress(Ascii("BT /F1 12 Tf 72 720 Td (Multi-ObjStm Page 2) Tj ET\n"));
+        byte[] c3 = FlateCompress(Ascii("BT /F1 12 Tf 72 720 Td (Multi-ObjStm Page 3) Tj ET\n"));
+
+        long off11 = WriteIndirectStream(ms, 11, $"<< /Filter /FlateDecode /Length {c1.Length} >>", c1);
+        long off12 = WriteIndirectStream(ms, 12, $"<< /Filter /FlateDecode /Length {c2.Length} >>", c2);
+        long off13 = WriteIndirectStream(ms, 13, $"<< /Filter /FlateDecode /Length {c3.Length} >>", c3);
+
+        // ObjStm 16: Catalog (1), Pages (2), Page1 (3), Page2 (4), Page3 (5)
+        long off16 = WriteObjectStream(ms, 16,
+        [
+            (1, "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /AcroForm 9 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 11 0 R /Annots [10 0 R 14 0 R] >>"),
+            (4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 12 0 R >>"),
+            (5, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 13 0 R >>")
+        ]);
+
+        // ObjStm 17: Outlines (6), Outline Item 1 (7), Outline Item 2 (8)
+        long off17 = WriteObjectStream(ms, 17,
+        [
+            (6, "<< /Type /Outlines /First 7 0 R /Last 8 0 R /Count 2 >>"),
+            (7, "<< /Title (Section One) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] >>"),
+            (8, "<< /Title (Section Two) /Parent 6 0 R /Prev 7 0 R /Dest [5 0 R /Fit] >>")
+        ]);
+
+        // ObjStm 18: AcroForm (9), Field1 (10), Field2 (14), Font (15)
+        long off18 = WriteObjectStream(ms, 18,
+        [
+            (9, "<< /Fields [10 0 R 14 0 R] /DR << /Font << /F1 15 0 R >> >> /DA (/F1 10 Tf 0 g) >>"),
+            (10, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (ApplicantName) /V (Ada Lovelace) /Rect [72 660 272 682] /P 3 0 R >>"),
+            (14, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (CaseId) /V (CASE-2026-09) /Rect [72 620 272 642] /P 3 0 R >>"),
+            (15, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        ]);
+
+        // XRef stream (obj 19): /Size 20 /W [1 3 1] encoded with PNG Up Predictor 12 (/Columns 5)
+        long off19 = ms.Position;
+        const int cols = 5;
+        byte[] rawXRef = new byte[20 * cols];
+        void SetEntry(int id, byte type, long f2, byte f3)
+        {
+            int p = id * cols;
+            rawXRef[p] = type;
+            rawXRef[p + 1] = (byte)((f2 >> 16) & 0xFF);
+            rawXRef[p + 2] = (byte)((f2 >> 8) & 0xFF);
+            rawXRef[p + 3] = (byte)(f2 & 0xFF);
+            rawXRef[p + 4] = f3;
+        }
+
+        SetEntry(0, 0, 0, 255);
+        SetEntry(1, 2, 16, 0);
+        SetEntry(2, 2, 16, 1);
+        SetEntry(3, 2, 16, 2);
+        SetEntry(4, 2, 16, 3);
+        SetEntry(5, 2, 16, 4);
+        SetEntry(6, 2, 17, 0);
+        SetEntry(7, 2, 17, 1);
+        SetEntry(8, 2, 17, 2);
+        SetEntry(9, 2, 18, 0);
+        SetEntry(10, 2, 18, 1);
+        SetEntry(11, 1, off11, 0);
+        SetEntry(12, 1, off12, 0);
+        SetEntry(13, 1, off13, 0);
+        SetEntry(14, 2, 18, 2);
+        SetEntry(15, 2, 18, 3);
+        SetEntry(16, 1, off16, 0);
+        SetEntry(17, 1, off17, 0);
+        SetEntry(18, 1, off18, 0);
+        SetEntry(19, 1, off19, 0);
+
+        byte[] pngUpFlate = FlateCompress(ApplyPngUpPredictor(rawXRef, cols));
+        WriteAscii(ms,
+            $"19 0 obj\n<< /Type /XRef /Size 20 /W [1 3 1] /Root 1 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {cols} >> /Length {pngUpFlate.Length} >>\nstream\n");
+        ms.Write(pngUpFlate);
+        WriteAscii(ms, "\nendstream\nendobj\n");
+        WriteAscii(ms, $"startxref\n{off19}\n%%EOF\n");
+
+        return new RealWorldPdfSample(
+            "multi_objstm_png_up_predictor_xref",
+            ms.ToArray(),
+            ExpectedMinPages: 3,
+            ExpectedTextHint: "Multi-ObjStm Page 1");
+    }
+
+    /// <summary>
+    /// 3. PAdES-B-LTA document: ETSI.CAdES.detached primary signature + embedded RFC 3161
+    /// signature timestamp + incremental /DSS &amp; /VRI + incremental /Type /DocTimeStamp.
+    /// </summary>
+    public static RealWorldPdfSample CreatePadesLtvDocument() => CachedPadesLtvSample.Value;
+
+    private static RealWorldPdfSample BuildPadesLtvDocument()
+    {
+        byte[] basePdf;
+        using (var doc = PdfDocument.Create())
+        {
+            doc.SetMetadata(new PdfMetadata { Title = "PAdES-LTV Corpus Specimen", Author = "PdfX" });
+            doc.AddBlankPage();
+            doc.SetPageContentBytes(
+                0,
+                Ascii("BT /F1 12 Tf 72 720 Td (PAdES-B-LTA Signed Contract Body) Tj ET\n"),
+                compress: true);
+            basePdf = doc.ToArray();
+        }
+
+        using var signerCert = CreateEphemeralSelfSignedCert("Corpus PAdES Signer", isTsa: false);
+        using var tsaCert = CreateEphemeralSelfSignedCert("Corpus Qualified TSA", isTsa: true);
+        var signTime = new DateTimeOffset(2026, 7, 1, 12, 0, 0, TimeSpan.Zero);
+
+        var bt = PdfLocalSigner.SignBytes(basePdf, signerCert, new PdfSignaturePrepareOptions
+        {
+            FieldName = "CorpusPadesSig",
+            SubFilter = "ETSI.CAdES.detached",
+            SigningTime = signTime,
+            TsaCertificate = tsaCert,
+            Incremental = true
+        });
+
+        var blt = PdfLtvStore.AddLtvDataBytes(
+            bt.SignedPdfBytes,
+            new PdfLtvValidationData
+            {
+                Certificates = [signerCert.RawData, tsaCert.RawData],
+                OcspResponses = [Ascii("CORPUS-OCSP-RESPONSE-DER")],
+                Crls = [Ascii("CORPUS-CRL-DER")],
+                UpdateTime = signTime.AddMinutes(1)
+            },
+            signatureContentsForVri: bt.CmsSignatureBytes,
+            incremental: true);
+
+        var blta = PdfLocalSigner.SignDocumentTimestampBytes(
+            blt.Bytes,
+            tsaCert,
+            genTime: signTime.AddMinutes(5),
+            options: new PdfSignaturePrepareOptions
+            {
+                FieldName = "CorpusArchiveTimeStamp",
+                Incremental = true
+            });
+
+        return new RealWorldPdfSample(
+            "pades_ltv_doc_timestamp",
+            blta.SignedPdfBytes,
+            ExpectedMinPages: 1,
+            ExpectedTextHint: "PAdES-B-LTA Signed Contract Body");
+    }
+
+    /// <summary>
+    /// 4. Messy redaction specimen combining mid-sentence TJ kerning PII, Type0/CID hex text,
+    /// ISO 32000-2 /Subtype /Redact annotation with /QuadPoints, inline image BI..ID..EI,
+    /// and page-level /PieceInfo private application data.
+    /// </summary>
+    public static RealWorldPdfSample CreateMessyRedactionDocument()
+    {
+        const string cidText = "CID-ID: 987-65-4321 [KEEP]";
+        var cmapSb = new StringBuilder();
+        cmapSb.Append("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
+        cmapSb.Append("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+        cmapSb.Append("/CMapName /Corpus-Identity-UCS def\n/CMapType 2 def\n");
+        cmapSb.Append("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+        cmapSb.Append($"{cidText.Length} beginbfchar\n");
+        var cidHex = new StringBuilder(cidText.Length * 4);
+        for (int i = 0; i < cidText.Length; i++)
+        {
+            int cid = i + 1;
+            cmapSb.Append($"<{cid:X4}> <{(int)cidText[i]:X4}>\n");
+            cidHex.Append($"{cid:X4}");
+        }
+        cmapSb.Append("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+        byte[] cmapFlate = FlateCompress(Ascii(cmapSb.ToString()));
+
+        // Combine TJ kerning PII, Type0 CID hex text, Courier line targeted by /Redact /QuadPoints, and BI..ID..EI inline image
+        using var contentMs = new MemoryStream();
+        WriteAscii(contentMs,
+            "BT\n" +
+            "/F1 12 Tf\n" +
+            "72 720 Td\n" +
+            "[(Patient: Alice, SSN: ) (123-) -20 (45-6789) ( - Cleared)] TJ\n" +
+            "ET\n" +
+            "BT\n" +
+            "/F0 12 Tf\n" +
+            "72 690 Td\n" +
+            $"<{cidHex}> Tj\n" +
+            "ET\n" +
+            "BT\n" +
+            "/F3 10 Tf\n" +
+            "72 650 Td\n" +
+            "(Keep: TOP-SECRET-CODE End) Tj\n" +
+            "ET\n" +
+            "q 20 0 0 20 400 650 cm BI /W 2 /H 2 /CS /RGB /BPC 8 ID ");
+        contentMs.Write([0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00]);
+        WriteAscii(contentMs, " EI Q\n");
+        byte[] contentBytes = contentMs.ToArray();
+
+        // Courier 10pt = 6pt/char: "Keep: " = [72..108], "TOP-SECRET-CODE" = [108..198], " End" = [198..222]
+        var objects = new Dictionary<int, byte[]>
+        {
+            [1] = Ascii("<< /Type /Catalog /Pages 2 0 R >>"),
+            [2] = Ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            [3] = Ascii(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
+                "/Resources << /Font << /F1 4 0 R /F3 5 0 R /F0 6 0 R >> >> " +
+                "/Contents 10 0 R /Annots [11 0 R] /PieceInfo 12 0 R >>"),
+            [4] = Ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            [5] = Ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"),
+            [6] = Ascii("<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEE+CorpusCID /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 9 0 R >>"),
+            [7] = Ascii("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEE+CorpusCID /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /DW 600 >>"),
+            [8] = Ascii("<< /Type /FontDescriptor /FontName /ABCDEE+CorpusCID /Flags 32 /FontBBox [-500 -250 1200 950] /ItalicAngle 0 /Ascent 750 /Descent -250 /CapHeight 700 /StemV 80 >>"),
+            [9] = MakeStreamObject($"\n<< /Filter /FlateDecode /Length {cmapFlate.Length} >>".TrimStart(), cmapFlate),
+            [10] = MakeStreamObject($"<< /Length {contentBytes.Length} >>", contentBytes),
+            [11] = Ascii("<< /Type /Annot /Subtype /Redact /Rect [108.5 645 197.5 662] /QuadPoints [108.5 662 197.5 662 108.5 645 197.5 645] /IC [0 0 0] >>"),
+            [12] = Ascii("<< /Illustrator << /Private (LEAKED-PIECEINFO-STATE) >> >>")
+        };
+
+        return new RealWorldPdfSample(
+            "messy_redaction_specimen",
+            AssembleClassicPdf("1.7", objects, rootId: 1),
+            ExpectedMinPages: 1,
+            ExpectedTextHint: "Patient: Alice");
+    }
+
+    /// <summary>
+    /// 5. Recovery specimen combining a corrupted /Type /ObjStm (invalid Flate payload) alongside
+    /// a valid /Type /ObjStm and deliberately broken XRef stream offsets.
+    /// </summary>
+    public static RealWorldPdfSample CreateDamagedObjStmAndBrokenXRef()
+    {
+        using var ms = new MemoryStream();
+        WriteAscii(ms, "%PDF-1.5\n");
+        ms.Write(BinaryHeaderComment);
+
+        long off4 = ms.Position;
+        WriteAscii(ms, "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+
+        // Valid ObjStm 5 holding Catalog (1), Pages (2), Page (3)
+        long off5 = WriteObjectStream(ms, 5,
+        [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>")
+        ]);
+
+        byte[] content = FlateCompress(Ascii("BT /F1 12 Tf 72 720 Td (Recovered Despite Broken ObjStm) Tj ET\n"));
+        long off6 = WriteIndirectStream(ms, 6, $"<< /Filter /FlateDecode /Length {content.Length} >>", content);
+
+        // Corrupted ObjStm 7 with invalid Flate bytes
+        byte[] garbageFlate = [0x78, 0x9C, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0x13, 0x37, 0x42, 0x99];
+        long off7 = WriteIndirectStream(ms, 7, $"<< /Type /ObjStm /N 2 /First 10 /Filter /FlateDecode /Length {garbageFlate.Length} >>", garbageFlate);
+
+        // Deliberately broken XRef stream (obj 8) with shifted/invalid offsets and reference to corrupt ObjStm 7
+        long off8 = ms.Position;
+        using var xrefData = new MemoryStream();
+        WriteXRefStreamEntry(xrefData, 0, 0, 255);
+        WriteXRefStreamEntry(xrefData, 2, 5, 0);
+        WriteXRefStreamEntry(xrefData, 2, 5, 1);
+        WriteXRefStreamEntry(xrefData, 2, 5, 2);
+        WriteXRefStreamEntry(xrefData, 1, (int)(off4 + 777), 0); // broken offset!
+        WriteXRefStreamEntry(xrefData, 1, (int)(off5 + 777), 0); // broken offset!
+        WriteXRefStreamEntry(xrefData, 1, (int)(off6 + 777), 0); // broken offset!
+        WriteXRefStreamEntry(xrefData, 1, (int)off7, 0);
+        WriteXRefStreamEntry(xrefData, 1, (int)off8, 0);
+        WriteXRefStreamEntry(xrefData, 2, 7, 0); // points into corrupted ObjStm 7!
+
+        byte[] xrefFlate = FlateCompress(xrefData.ToArray());
+        WriteAscii(ms, $"8 0 obj\n<< /Type /XRef /Size 10 /W [1 2 1] /Root 1 0 R /Filter /FlateDecode /Length {xrefFlate.Length} >>\nstream\n");
+        ms.Write(xrefFlate);
+        WriteAscii(ms, "\nendstream\nendobj\n");
+        WriteAscii(ms, $"startxref\n{off8}\n%%EOF\n");
+
+        return new RealWorldPdfSample(
+            "damaged_objstm_broken_xref",
+            ms.ToArray(),
+            IsDamaged: true,
+            ExpectedMinPages: 0,
+            ExpectedTextHint: "Recovered Despite Broken ObjStm");
+    }
+
+    /// <summary>
+    /// 6. Nested Form XObject (/FmOuter -> /FmInner) + CTM rotation &amp; scaling transforms +
+    /// multi-stream /Contents array mixing Flate and uncompressed streams.
+    /// </summary>
+    public static RealWorldPdfSample CreateNestedFormXObjectCtmAndMultiContents()
+    {
+        string stream1 = "q\nBT /F1 12 Tf 72 740 Td (Multi-Stream Part One) Tj ET\n";
+        string stream2 =
+            "q 0 1 -1 0 300 500 cm BT /F1 11 Tf 0 0 Td (Rotated 90deg Text) Tj ET Q\n" +
+            "q 0.5 0 0 0.5 50 400 cm /FmOuter Do Q\n";
+        string stream3 = "BT /F1 12 Tf 72 120 Td (Multi-Stream Part Three) Tj ET\nQ\n";
+
+        string outerForm =
+            "BT /F1 12 Tf 10 80 Td (Outer Form Text) Tj ET\n" +
+            "q 1 0 0 1 15 25 cm /FmInner Do Q\n";
+        string innerForm =
+            "BT /F1 10 Tf 5 20 Td (Deep Nested Inner Form Text) Tj ET\n";
+
+        byte[] stream2Flate = FlateCompress(Ascii(stream2));
+        byte[] outerFlate = FlateCompress(Ascii(outerForm));
+
+        var objects = new Dictionary<int, byte[]>
+        {
+            [1] = Ascii("<< /Type /Catalog /Pages 2 0 R >>"),
+            [2] = Ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            [3] = Ascii(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
+                "/Resources << /Font << /F1 4 0 R >> /XObject << /FmOuter 8 0 R >> >> " +
+                "/Contents [5 0 R 6 0 R 7 0 R] >>"),
+            [4] = Ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            [5] = MakeStreamObject($"<< /Length {stream1.Length} >>", Ascii(stream1)),
+            [6] = MakeStreamObject($"<< /Filter /FlateDecode /Length {stream2Flate.Length} >>", stream2Flate),
+            [7] = MakeStreamObject($"<< /Length {stream3.Length} >>", Ascii(stream3)),
+            [8] = MakeStreamObject(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 400 200] /Matrix [1 0 0 1 20 30] " +
+                "/Resources << /Font << /F1 4 0 R >> /XObject << /FmInner 9 0 R >> >> " +
+                $"/Filter /FlateDecode /Length {outerFlate.Length} >>",
+                outerFlate),
+            [9] = MakeStreamObject(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 250 100] /Matrix [0.8 0 0 0.8 10 15] " +
+                $"/Resources << /Font << /F1 4 0 R >> >> /Length {innerForm.Length} >>",
+                Ascii(innerForm))
+        };
+
+        return new RealWorldPdfSample(
+            "nested_form_xobject_ctm_multi_contents",
+            AssembleClassicPdf("1.7", objects, rootId: 1),
+            ExpectedMinPages: 1,
+            ExpectedTextHint: "Deep Nested Inner Form Text");
+    }
+
     // ---------- Helpers ----------
 
     private static RealWorldPdfSample CreateEncryptedSample(string name, bool useAes128, string userPassword)
@@ -786,4 +1182,81 @@ public static class RealWorldPdfFactory
 
     private static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
     private static void WriteAscii(Stream s, string text) => s.Write(Encoding.ASCII.GetBytes(text));
+
+    private static long WriteIndirectStream(MemoryStream ms, int id, string dict, byte[] raw)
+    {
+        long offset = ms.Position;
+        WriteAscii(ms, $"{id} 0 obj\n{dict}\nstream\n");
+        ms.Write(raw);
+        WriteAscii(ms, "\nendstream\nendobj\n");
+        return offset;
+    }
+
+    private static long WriteObjectStream(MemoryStream ms, int objStmId, IReadOnlyList<(int Id, string Body)> items)
+    {
+        var bodySb = new StringBuilder();
+        var headerSb = new StringBuilder();
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (i > 0) headerSb.Append(' ');
+            headerSb.Append(items[i].Id);
+            headerSb.Append(' ');
+            headerSb.Append(bodySb.Length);
+            bodySb.Append(items[i].Body);
+            bodySb.Append('\n');
+        }
+        headerSb.Append('\n');
+        string header = headerSb.ToString();
+        byte[] flate = FlateCompress(Ascii(header + bodySb));
+        return WriteIndirectStream(
+            ms,
+            objStmId,
+            $"<< /Type /ObjStm /N {items.Count} /First {header.Length} /Filter /FlateDecode /Length {flate.Length} >>",
+            flate);
+    }
+
+    private static byte[] ApplyPngUpPredictor(byte[] rawRows, int columns)
+    {
+        int rowCount = rawRows.Length / columns;
+        byte[] output = new byte[rowCount * (columns + 1)];
+        byte[] prev = new byte[columns];
+        for (int r = 0; r < rowCount; r++)
+        {
+            int inBase = r * columns;
+            int outBase = r * (columns + 1);
+            output[outBase] = 2; // PNG Up filter
+            for (int c = 0; c < columns; c++)
+            {
+                byte cur = rawRows[inBase + c];
+                output[outBase + 1 + c] = (byte)((cur - prev[c]) & 0xFF);
+                prev[c] = cur;
+            }
+        }
+        return output;
+    }
+
+    private static X509Certificate2 CreateEphemeralSelfSignedCert(string commonName, bool isTsa)
+    {
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest(
+            $"CN={commonName}, O=PdfX Corpus Tests",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        req.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation,
+            critical: true));
+
+        if (isTsa)
+        {
+            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                new OidCollection { new("1.3.6.1.5.5.7.3.8") },
+                critical: true));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        using var ephemeral = req.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(1));
+        byte[] pfx = ephemeral.Export(X509ContentType.Pfx, "corpus-pwd");
+        return X509CertificateLoader.LoadPkcs12(pfx, "corpus-pwd", X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable);
+    }
 }

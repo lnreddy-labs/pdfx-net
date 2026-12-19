@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -66,6 +67,18 @@ public sealed class PdfSaveOptions
 /// </summary>
 public sealed class PdfWriter
 {
+    private static readonly byte[] BinaryHeaderComment = [(byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n'];
+    private static readonly string[] XRefTrailerKeys = ["Root", "Info", "ID", "Encrypt"];
+    private static ReadOnlySpan<byte> HexDigits => "0123456789ABCDEF"u8;
+
+    private sealed class DictionaryEntryKeyComparer : IComparer<KeyValuePair<string, PdfObject>>
+    {
+        public static readonly DictionaryEntryKeyComparer Instance = new();
+
+        public int Compare(KeyValuePair<string, PdfObject> x, KeyValuePair<string, PdfObject> y) =>
+            string.CompareOrdinal(x.Key, y.Key);
+    }
+
     private readonly IBufferWriter<byte> _output;
     private long _bytesWritten;
 
@@ -88,12 +101,19 @@ public sealed class PdfWriter
             ? CollectReachable(objects, trailer)
             : new HashSet<int>(objects.Keys);
 
-        var sortedIds = liveIds.Where(id => id > 0).OrderBy(x => x).ToList();
+        var sortedIds = new List<int>(liveIds.Count);
+        foreach (int id in liveIds)
+        {
+            if (id > 0) sortedIds.Add(id);
+        }
+        sortedIds.Sort();
         int maxId = sortedIds.Count > 0 ? sortedIds[^1] : 0;
 
-        WriteAscii($"%PDF-{effectiveVersion}\n");
+        WriteBytes("%PDF-"u8);
+        WriteAscii(effectiveVersion);
+        WriteByte((byte)'\n');
         if (options.WriteBinaryHeaderComment)
-            WriteBytes(new byte[] { (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n' });
+            WriteBytes(BinaryHeaderComment);
 
         if (useXRefStream)
         {
@@ -106,22 +126,22 @@ public sealed class PdfWriter
         {
             if (!objects.TryGetValue(id, out var obj)) continue;
             offsets[id] = _bytesWritten;
-            WriteAscii($"{id} 0 obj\n");
+            WriteObjHeader(id);
             WriteObject(obj);
-            WriteAscii("\nendobj\n");
+            WriteBytes("\nendobj\n"u8);
         }
 
         long xrefOffset = _bytesWritten;
-        WriteAscii("xref\n");
-        WriteAscii($"0 {maxId + 1}\n");
-        WriteAscii("0000000000 65535 f \n");
+        WriteBytes("xref\n0 "u8);
+        WriteInt(maxId + 1);
+        WriteBytes("\n0000000000 65535 f \n"u8);
 
         for (int id = 1; id <= maxId; id++)
         {
             if (offsets.TryGetValue(id, out long off))
-                WriteAscii($"{off:D10} 00000 n \n");
+                WriteXRefInUseEntry(off);
             else
-                WriteAscii("0000000000 65535 f \n");
+                WriteBytes("0000000000 65535 f \n"u8);
         }
 
         var cleanTrailer = (PdfDictionary)trailer.DeepClone();
@@ -132,9 +152,11 @@ public sealed class PdfWriter
 
         ApplyFileId(cleanTrailer, options, effectiveVersion, maxId, xrefOffset, sortedIds.Count);
 
-        WriteAscii("trailer\n");
+        WriteBytes("trailer\n"u8);
         WriteObject(cleanTrailer);
-        WriteAscii($"\nstartxref\n{xrefOffset}\n%%EOF\n");
+        WriteBytes("\nstartxref\n"u8);
+        WriteInt(xrefOffset);
+        WriteBytes("\n%%EOF\n"u8);
     }
 
     private void WriteDocumentWithXRefStream(
@@ -168,9 +190,9 @@ public sealed class PdfWriter
         {
             long offset = _bytesWritten;
             xrefEntries[id] = new XRefEntry(1, offset, 0);
-            WriteAscii($"{id} 0 obj\n");
+            WriteObjHeader(id);
             WriteObject(obj);
-            WriteAscii("\nendobj\n");
+            WriteBytes("\nendobj\n"u8);
         }
 
         int nextSyntheticId = maxLiveId + 1;
@@ -188,9 +210,9 @@ public sealed class PdfWriter
                 long stmOffset = _bytesWritten;
                 xrefEntries[objStmId] = new XRefEntry(1, stmOffset, 0);
 
-                WriteAscii($"{objStmId} 0 obj\n");
+                WriteObjHeader(objStmId);
                 WriteObject(objStm);
-                WriteAscii("\nendobj\n");
+                WriteBytes("\nendobj\n"u8);
 
                 for (int idx = 0; idx < chunk.Count; idx++)
                     xrefEntries[chunk[idx].ObjectNumber] = new XRefEntry(2, objStmId, idx);
@@ -201,7 +223,7 @@ public sealed class PdfWriter
         long xrefOffset = _bytesWritten;
 
         var trailerEntries = new PdfDictionary();
-        foreach (string key in new[] { "Root", "Info", "ID", "Encrypt" })
+        foreach (string key in XRefTrailerKeys)
         {
             var val = trailer[key];
             if (val is not null)
@@ -216,10 +238,11 @@ public sealed class PdfWriter
             trailerEntries,
             options.CompressStreams);
 
-        WriteAscii($"{xrefObjId} 0 obj\n");
+        WriteObjHeader(xrefObjId);
         WriteObject(xrefStream);
-        WriteAscii("\nendobj\n");
-        WriteAscii($"startxref\n{xrefOffset}\n%%EOF\n");
+        WriteBytes("\nendobj\nstartxref\n"u8);
+        WriteInt(xrefOffset);
+        WriteBytes("\n%%EOF\n"u8);
     }
 
     /// <summary>
@@ -247,22 +270,25 @@ public sealed class PdfWriter
         if (originalBytes.Length > 0 && originalBytes[^1] != (byte)'\n')
             WriteByte((byte)'\n');
 
-        var sortedDirty = dirtyObjectIds
-            .Where(objects.ContainsKey)
-            .OrderBy(id => id)
-            .ToList();
+        var sortedDirty = new List<int>(dirtyObjectIds.Count);
+        foreach (int id in dirtyObjectIds)
+        {
+            if (objects.ContainsKey(id))
+                sortedDirty.Add(id);
+        }
+        sortedDirty.Sort();
 
         var offsets = new Dictionary<int, long>(sortedDirty.Count);
         foreach (int id in sortedDirty)
         {
             offsets[id] = _bytesWritten;
-            WriteAscii($"{id} 0 obj\n");
+            WriteObjHeader(id);
             WriteObject(objects[id]);
-            WriteAscii("\nendobj\n");
+            WriteBytes("\nendobj\n"u8);
         }
 
         long newXrefOffset = _bytesWritten;
-        WriteAscii("xref\n");
+        WriteBytes("xref\n"u8);
 
         // Emit contiguous XRef subsections for dirty IDs
         int i = 0;
@@ -273,19 +299,23 @@ public sealed class PdfWriter
             while (i + count < sortedDirty.Count && sortedDirty[i + count] == start + count)
                 count++;
 
-            WriteAscii($"{start} {count}\n");
+            WriteInt(start);
+            WriteByte((byte)' ');
+            WriteInt(count);
+            WriteByte((byte)'\n');
             for (int k = 0; k < count; k++)
-            {
-                long off = offsets[start + k];
-                WriteAscii($"{off:D10} 00000 n \n");
-            }
+                WriteXRefInUseEntry(offsets[start + k]);
             i += count;
         }
 
+        int maxExistingKey = 0;
+        foreach (int key in objects.Keys)
+        {
+            if (key > maxExistingKey) maxExistingKey = key;
+        }
+
         int maxObjId = Math.Max(
-            Math.Max(
-                objects.Count > 0 ? objects.Keys.Max() : 0,
-                (int)(trailer.GetInt("Size") ?? 1) - 1),
+            Math.Max(maxExistingKey, (int)(trailer.GetInt("Size") ?? 1) - 1),
             minMaxObjectId);
 
         var incTrailer = (PdfDictionary)trailer.DeepClone();
@@ -294,9 +324,11 @@ public sealed class PdfWriter
         incTrailer.SetInt("Prev", previousStartXRef);
         incTrailer.Remove("XRefStm");
 
-        WriteAscii("trailer\n");
+        WriteBytes("trailer\n"u8);
         WriteObject(incTrailer);
-        WriteAscii($"\nstartxref\n{newXrefOffset}\n%%EOF\n");
+        WriteBytes("\nstartxref\n"u8);
+        WriteInt(newXrefOffset);
+        WriteBytes("\n%%EOF\n"u8);
     }
 
     internal void WriteObject(PdfObject obj)
@@ -304,16 +336,16 @@ public sealed class PdfWriter
         switch (obj)
         {
             case PdfNull:
-                WriteAscii("null");
+                WriteBytes("null"u8);
                 break;
             case PdfBool b:
-                WriteAscii(b.Value ? "true" : "false");
+                WriteBytes(b.Value ? "true"u8 : "false"u8);
                 break;
             case PdfInt i:
-                WriteAscii(i.Value.ToString(CultureInfo.InvariantCulture));
+                WriteInt(i.Value);
                 break;
             case PdfReal r:
-                WriteAscii(FormatReal(r.Value));
+                WriteReal(r.Value);
                 break;
             case PdfName n:
                 WriteName(n.Value);
@@ -322,80 +354,282 @@ public sealed class PdfWriter
                 WriteString(s);
                 break;
             case PdfIndirectRef ir:
-                WriteAscii($"{ir.ObjectNumber} {ir.Generation} R");
+                WriteInt(ir.ObjectNumber);
+                WriteByte((byte)' ');
+                WriteInt(ir.Generation);
+                WriteBytes(" R"u8);
                 break;
             case PdfArray arr:
-                WriteAscii("[");
+                WriteByte((byte)'[');
                 for (int i = 0; i < arr.Count; i++)
                 {
-                    if (i > 0) WriteAscii(" ");
+                    if (i > 0) WriteByte((byte)' ');
                     WriteObject(arr[i]);
                 }
-                WriteAscii("]");
+                WriteByte((byte)']');
                 break;
             case PdfDictionary dict:
-                WriteAscii("<<");
-                foreach (var kv in dict.Entries.OrderBy(k => k.Key, StringComparer.Ordinal))
-                {
-                    WriteName(kv.Key);
-                    WriteAscii(" ");
-                    WriteObject(kv.Value);
-                    WriteAscii(" ");
-                }
-                WriteAscii(">>");
+                WriteDictionary(dict);
                 break;
             case PdfStream stm:
                 var rawSpan = stm.RawMemory.Span;
                 stm.Dictionary.SetInt("Length", rawSpan.Length);
-                WriteObject(stm.Dictionary);
-                WriteAscii("\nstream\n");
+                WriteDictionary(stm.Dictionary);
+                WriteBytes("\nstream\n"u8);
                 WriteBytes(rawSpan);
-                WriteAscii("\nendstream");
+                WriteBytes("\nendstream"u8);
                 break;
         }
     }
 
+    private void WriteDictionary(PdfDictionary dict)
+    {
+        WriteBytes("<<"u8);
+        int count = dict.Count;
+        if (count == 0)
+        {
+            WriteBytes(">>"u8);
+            return;
+        }
+
+        if (count == 1)
+        {
+            if (dict.Entries is Dictionary<string, PdfObject> concreteSingle)
+            {
+                foreach (var kv in concreteSingle)
+                {
+                    WriteName(kv.Key);
+                    WriteByte((byte)' ');
+                    WriteObject(kv.Value);
+                    WriteByte((byte)' ');
+                }
+            }
+            else
+            {
+                foreach (var kv in dict.Entries)
+                {
+                    WriteName(kv.Key);
+                    WriteByte((byte)' ');
+                    WriteObject(kv.Value);
+                    WriteByte((byte)' ');
+                }
+            }
+            WriteBytes(">>"u8);
+            return;
+        }
+
+        if (count == 2)
+        {
+            KeyValuePair<string, PdfObject> first = default;
+            KeyValuePair<string, PdfObject> second = default;
+            int idx = 0;
+            if (dict.Entries is Dictionary<string, PdfObject> concretePair)
+            {
+                foreach (var kv in concretePair)
+                {
+                    if (idx == 0) first = kv;
+                    else second = kv;
+                    idx++;
+                }
+            }
+            else
+            {
+                foreach (var kv in dict.Entries)
+                {
+                    if (idx == 0) first = kv;
+                    else second = kv;
+                    idx++;
+                }
+            }
+
+            if (string.CompareOrdinal(first.Key, second.Key) > 0)
+                (first, second) = (second, first);
+
+            WriteName(first.Key);
+            WriteByte((byte)' ');
+            WriteObject(first.Value);
+            WriteByte((byte)' ');
+            WriteName(second.Key);
+            WriteByte((byte)' ');
+            WriteObject(second.Value);
+            WriteByte((byte)' ');
+            WriteBytes(">>"u8);
+            return;
+        }
+
+        var rented = ArrayPool<KeyValuePair<string, PdfObject>>.Shared.Rent(count);
+        int populated = 0;
+        try
+        {
+            if (dict.Entries is Dictionary<string, PdfObject> concreteDict)
+            {
+                foreach (var kv in concreteDict)
+                    rented[populated++] = kv;
+            }
+            else
+            {
+                foreach (var kv in dict.Entries)
+                    rented[populated++] = kv;
+            }
+
+            if (populated <= 16)
+            {
+                for (int a = 1; a < populated; a++)
+                {
+                    var item = rented[a];
+                    int b = a - 1;
+                    while (b >= 0 && string.CompareOrdinal(rented[b].Key, item.Key) > 0)
+                    {
+                        rented[b + 1] = rented[b];
+                        b--;
+                    }
+                    rented[b + 1] = item;
+                }
+            }
+            else
+            {
+                Array.Sort(rented, 0, populated, DictionaryEntryKeyComparer.Instance);
+            }
+
+            for (int k = 0; k < populated; k++)
+            {
+                WriteName(rented[k].Key);
+                WriteByte((byte)' ');
+                WriteObject(rented[k].Value);
+                WriteByte((byte)' ');
+            }
+        }
+        finally
+        {
+            Array.Clear(rented, 0, populated);
+            ArrayPool<KeyValuePair<string, PdfObject>>.Shared.Return(rented);
+        }
+
+        WriteBytes(">>"u8);
+    }
+
     private void WriteName(string name)
     {
-        WriteAscii("/");
-        foreach (char ch in name)
+        WriteByte((byte)'/');
+        ReadOnlySpan<byte> hex = HexDigits;
+        for (int i = 0; i < name.Length; i++)
         {
-            byte b = (byte)ch;
+            byte b = (byte)name[i];
             if (b < 0x21 || b > 0x7E || b == (byte)'#' || PdfLexer.IsDelimiter(b))
-                WriteAscii($"#{b:X2}");
+            {
+                var span = _output.GetSpan(3);
+                span[0] = (byte)'#';
+                span[1] = hex[b >> 4];
+                span[2] = hex[b & 0xF];
+                _output.Advance(3);
+                _bytesWritten += 3;
+            }
             else
+            {
                 WriteByte(b);
+            }
         }
     }
 
     private void WriteString(PdfString s)
     {
+        byte[] bytes = s.Bytes;
         if (s.IsHex)
         {
-            WriteAscii("<");
-            foreach (byte b in s.Bytes) WriteAscii(b.ToString("X2"));
-            WriteAscii(">");
+            int total = bytes.Length * 2 + 2;
+            var span = _output.GetSpan(total);
+            ReadOnlySpan<byte> hex = HexDigits;
+            int pos = 0;
+            span[pos++] = (byte)'<';
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                byte b = bytes[i];
+                span[pos++] = hex[b >> 4];
+                span[pos++] = hex[b & 0xF];
+            }
+            span[pos++] = (byte)'>';
+            _output.Advance(pos);
+            _bytesWritten += pos;
             return;
         }
 
-        WriteAscii("(");
-        foreach (byte b in s.Bytes)
+        WriteByte((byte)'(');
+        for (int i = 0; i < bytes.Length; i++)
         {
+            byte b = bytes[i];
             switch (b)
             {
-                case (byte)'(': WriteAscii("\\("); break;
-                case (byte)')': WriteAscii("\\)"); break;
-                case (byte)'\\': WriteAscii("\\\\"); break;
-                case (byte)'\n': WriteAscii("\\n"); break;
-                case (byte)'\r': WriteAscii("\\r"); break;
+                case (byte)'(': WriteBytes("\\("u8); break;
+                case (byte)')': WriteBytes("\\)"u8); break;
+                case (byte)'\\': WriteBytes("\\\\"u8); break;
+                case (byte)'\n': WriteBytes("\\n"u8); break;
+                case (byte)'\r': WriteBytes("\\r"u8); break;
                 default: WriteByte(b); break;
             }
         }
-        WriteAscii(")");
+        WriteByte((byte)')');
     }
 
-    private static string FormatReal(double value) =>
-        Math.Abs(value) < 1e-9 ? "0" : value.ToString("0.####", CultureInfo.InvariantCulture);
+    private void WriteObjHeader(int id)
+    {
+        WriteInt(id);
+        WriteBytes(" 0 obj\n"u8);
+    }
+
+    private void WriteXRefInUseEntry(long off)
+    {
+        if ((ulong)off <= 9_999_999_999UL)
+        {
+            var span = _output.GetSpan(20);
+            long v = off;
+            for (int pos = 9; pos >= 0; pos--)
+            {
+                v = Math.DivRem(v, 10, out long rem);
+                span[pos] = (byte)('0' + rem);
+            }
+            " 00000 n \n"u8.CopyTo(span.Slice(10));
+            _output.Advance(20);
+            _bytesWritten += 20;
+            return;
+        }
+
+        WriteAscii($"{off:D10} 00000 n \n");
+    }
+
+    private void WriteInt(long value)
+    {
+        var span = _output.GetSpan(24);
+        if (Utf8Formatter.TryFormat(value, span, out int written))
+        {
+            _output.Advance(written);
+            _bytesWritten += written;
+            return;
+        }
+
+        WriteAscii(value.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private void WriteReal(double value)
+    {
+        if (Math.Abs(value) < 1e-9)
+        {
+            WriteByte((byte)'0');
+            return;
+        }
+
+        Span<char> chars = stackalloc char[32];
+        if (value.TryFormat(chars, out int written, "0.####", CultureInfo.InvariantCulture))
+        {
+            var span = _output.GetSpan(written);
+            for (int i = 0; i < written; i++)
+                span[i] = (byte)chars[i];
+            _output.Advance(written);
+            _bytesWritten += written;
+            return;
+        }
+
+        WriteAscii(value.ToString("0.####", CultureInfo.InvariantCulture));
+    }
 
     private void WriteAscii(string text)
     {
@@ -505,7 +739,14 @@ public sealed class PdfWriter
                     foreach (var item in arr.Items) queue.Enqueue(item);
                     break;
                 case PdfDictionary d:
-                    foreach (var kv in d.Entries) queue.Enqueue(kv.Value);
+                    if (d.Entries is Dictionary<string, PdfObject> concreteDict)
+                    {
+                        foreach (var kv in concreteDict) queue.Enqueue(kv.Value);
+                    }
+                    else
+                    {
+                        foreach (var kv in d.Entries) queue.Enqueue(kv.Value);
+                    }
                     break;
                 case PdfStream stm:
                     queue.Enqueue(stm.Dictionary);

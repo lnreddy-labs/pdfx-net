@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -70,11 +71,37 @@ public static class PdfRedactor
 
     private static readonly string[] AnnotationTextKeys = ["Contents", "T", "Subj", "RC", "NM"];
     private static readonly string[] FormFieldTextKeys = ["V", "DV", "TU"];
+    private static readonly byte[] QPrefixBytes = "q\n"u8.ToArray();
+    private static ReadOnlySpan<char> HexChars => "0123456789ABCDEF";
+
+    private enum ContentOp : byte
+    {
+        Other,
+        SaveState,
+        RestoreState,
+        ConcatMatrix,
+        BeginText,
+        SetFont,
+        SetCharSpacing,
+        SetWordSpacing,
+        SetHorizScaling,
+        SetLeading,
+        SetRise,
+        SetTextMatrix,
+        MoveText,
+        MoveTextSetLeading,
+        NextLine,
+        ShowText,
+        MoveShowText,
+        SetSpacingShowText,
+        ShowTextArray,
+        InvokeXObject
+    }
 
     private readonly record struct RegionTarget(RedactionBox Box, string? FillColorOps);
 
     private readonly record struct TrackedGlyph(
-        byte[] RawBytes,
+        ReadOnlyMemory<byte> RawSlice,
         uint Code,
         int ByteLength,
         string Unicode,
@@ -89,15 +116,72 @@ public static class PdfRedactor
         double PrecedingKerning,
         bool FromHexString);
 
-    private sealed class TrackedRun
+    private readonly record struct TrackedRun(
+        string Text,
+        double X,
+        double Y,
+        double Width,
+        double Height,
+        List<TrackedGlyph> Glyphs,
+        double TrailingKerning);
+
+    private sealed class RedactionScratch
     {
-        public string Text { get; init; } = "";
-        public double X { get; init; }
-        public double Y { get; init; }
-        public double Width { get; init; }
-        public double Height { get; init; }
-        public List<TrackedGlyph> Glyphs { get; init; } = [];
-        public double TrailingKerning { get; init; }
+        public readonly List<DecodedGlyph> GlyphBuf = new(64);
+        public readonly List<TrackedGlyph> TrackedGlyphs = new(64);
+        public readonly StringBuilder RunTextSb = new(128);
+        public readonly StringBuilder RegionSampleSb = new(64);
+        public readonly List<string> TjItems = new(16);
+        public readonly List<byte> CurBytes = new(64);
+        public readonly StringBuilder FormatSb = new(128);
+        public readonly List<DecodedGlyph> LabelGlyphBuf = new(16);
+        public readonly ArrayBufferWriter<byte> PageOutput = new(4096);
+        public readonly List<PdfToken> PageOperands = new(16);
+        public readonly Stack<PdfTextInterpreter.GraphicsState> PageStateStack = new(16);
+        public bool[] RedactedFlags = new bool[64];
+        public bool[] PatternMatchedFlags = new bool[64];
+
+        public void EnsureFlagCapacity(int n)
+        {
+            if (RedactedFlags.Length < n)
+            {
+                int next = Math.Max(n, RedactedFlags.Length * 2);
+                RedactedFlags = new bool[next];
+                PatternMatchedFlags = new bool[next];
+            }
+            Array.Clear(RedactedFlags, 0, n);
+            Array.Clear(PatternMatchedFlags, 0, n);
+        }
+    }
+
+    private sealed class LazyDarkRects
+    {
+        private readonly PdfDocument _doc;
+        private readonly byte[] _pageRaw;
+        private readonly PdfDictionary? _pageResources;
+        private List<PdfFilledRect>? _rects;
+
+        public LazyDarkRects(PdfDocument doc, byte[] pageRaw, PdfDictionary? pageResources)
+        {
+            _doc = doc;
+            _pageRaw = pageRaw;
+            _pageResources = pageResources;
+        }
+
+        public List<PdfFilledRect> GetOrScan()
+        {
+            if (_rects is not null)
+                return _rects;
+
+            _rects = [];
+            if (_pageRaw.Length > 0)
+            {
+                var state = PdfTextInterpreter.GraphicsState.CreateDefault();
+                var visited = new HashSet<int>();
+                CollectDarkRectsFromStream(_doc, _pageRaw, _pageResources, ref state, _rects, visited, depth: 0);
+            }
+            return _rects;
+        }
     }
 
     /// <summary>
@@ -126,6 +210,7 @@ public static class PdfRedactor
                 continue;
 
             var glyphRuns = CollectPageGlyphRuns(doc, pageIdx);
+            var leakedSb = new StringBuilder(64);
 
             foreach (var box in interpreted.DarkRects)
             {
@@ -146,7 +231,7 @@ public static class PdfRedactor
                     double minY = double.PositiveInfinity;
                     double maxX = double.NegativeInfinity;
                     double maxY = double.NegativeInfinity;
-                    var leakedSb = new StringBuilder();
+                    leakedSb.Clear();
 
                     for (int i = 0; i < run.Glyphs.Count; i++)
                     {
@@ -200,13 +285,18 @@ public static class PdfRedactor
         string replacement = string.IsNullOrEmpty(options.ReplacementLabel) ? "" : options.ReplacementLabel;
         var pageRefs = doc.GetPageRefs();
         var fontCache = new Dictionary<PdfDictionary, Dictionary<string, PdfFontInfo>>();
+        var scratch = new RedactionScratch();
+        var blackouts = new StringBuilder(256);
+        var samples = new List<string>();
+        var visitedForms = new HashSet<int>();
+        var pageRegions = new List<RegionTarget>();
 
         for (int pageIdx = 0; pageIdx < pageRefs.Count; pageIdx++)
         {
             var pageRef = pageRefs[pageIdx];
             var pageDict = doc.Resolve(pageRef) as PdfDictionary;
 
-            var pageRegions = new List<RegionTarget>();
+            pageRegions.Clear();
             foreach (var r in options.Regions)
             {
                 if (r.PageIndex == pageIdx)
@@ -216,70 +306,71 @@ public static class PdfRedactor
             if (options.ApplyRedactAnnotations && pageDict is not null)
                 ExtractAndRemoveRedactAnnotations(doc, pageIdx, pageRef, pageDict, pageRegions, report);
 
-            byte[] raw = doc.GetPageContentBytes(pageIdx);
-            if (raw.Length > 0 || pageRegions.Count > 0)
+            if (compiledRegexes.Count > 0 || pageRegions.Count > 0)
             {
-                var resources = PdfTextInterpreter.ResolvePageResources(doc, pageDict);
-                var state = PdfTextInterpreter.GraphicsState.CreateDefault();
-                var blackouts = new StringBuilder();
-                var samples = new List<string>();
-                var visitedForms = new HashSet<int>();
-                var existingDarkRects = (raw.Length > 0 && (compiledRegexes.Count > 0 || pageRegions.Count > 0))
-                    ? PdfTextInterpreter.InterpretPage(doc, pageIdx).DarkRects
-                    : [];
-
-                var (rewritten, removedCount, subRunsSplit) = ProcessContentStream(
-                    doc,
-                    pageIdx,
-                    raw,
-                    resources,
-                    ref state,
-                    compiledRegexes,
-                    pageRegions,
-                    existingDarkRects,
-                    options,
-                    blackouts,
-                    samples,
-                    visitedForms,
-                    fontCache,
-                    depth: 0);
-
-                foreach (var reg in pageRegions)
+                byte[] raw = doc.GetPageContentBytes(pageIdx);
+                if (raw.Length > 0 || pageRegions.Count > 0)
                 {
-                    if (reg.FillColorOps is not null)
-                    {
-                        if (reg.FillColorOps.Length > 0 && options.DrawBlackoutBar)
-                            AppendFilledBox(blackouts, reg.FillColorOps, reg.Box.X, reg.Box.Y, reg.Box.Width, reg.Box.Height);
-                    }
-                    else if (options.DrawBlackoutBar)
-                    {
-                        AppendBlackoutBox(blackouts, reg.Box.X, reg.Box.Y, reg.Box.Width, reg.Box.Height);
-                    }
-                }
+                    var resources = PdfTextInterpreter.ResolvePageResources(doc, pageDict);
+                    var state = PdfTextInterpreter.GraphicsState.CreateDefault();
+                    blackouts.Clear();
+                    samples.Clear();
+                    visitedForms.Clear();
+                    var existingDarkRects = new LazyDarkRects(doc, raw, resources);
 
-                report.TextRunsRemoved += removedCount;
-                report.SubRunsSplit += subRunsSplit;
-                report.RegionsExcised += pageRegions.Count;
-                foreach (var s in samples)
-                {
-                    if (report.MatchedSamples.Count < 25)
-                        report.MatchedSamples.Add(s);
-                }
+                    var (rewritten, removedCount, subRunsSplit) = ProcessContentStream(
+                        doc,
+                        pageIdx,
+                        raw,
+                        resources,
+                        ref state,
+                        compiledRegexes,
+                        pageRegions,
+                        existingDarkRects,
+                        options,
+                        blackouts,
+                        samples,
+                        visitedForms,
+                        fontCache,
+                        scratch,
+                        depth: 0);
 
-                if (removedCount > 0 || pageRegions.Count > 0)
-                {
-                    byte[] finalBytes;
-                    if (blackouts.Length > 0)
+                    foreach (var reg in pageRegions)
                     {
-                        var prefix = Encoding.Latin1.GetBytes("q\n");
-                        var suffix = Encoding.Latin1.GetBytes("\nQ\n" + blackouts);
-                        finalBytes = CombineBytes(prefix, rewritten, suffix);
+                        if (reg.FillColorOps is not null)
+                        {
+                            if (reg.FillColorOps.Length > 0 && options.DrawBlackoutBar)
+                                AppendFilledBox(blackouts, reg.FillColorOps, reg.Box.X, reg.Box.Y, reg.Box.Width, reg.Box.Height);
+                        }
+                        else if (options.DrawBlackoutBar)
+                        {
+                            AppendBlackoutBox(blackouts, reg.Box.X, reg.Box.Y, reg.Box.Width, reg.Box.Height);
+                        }
                     }
-                    else
+
+                    report.TextRunsRemoved += removedCount;
+                    report.SubRunsSplit += subRunsSplit;
+                    report.RegionsExcised += pageRegions.Count;
+                    foreach (var s in samples)
                     {
-                        finalBytes = rewritten;
+                        if (report.MatchedSamples.Count < 25)
+                            report.MatchedSamples.Add(s);
                     }
-                    doc.SetPageContentBytes(pageIdx, finalBytes, compress: true);
+
+                    if (removedCount > 0 || pageRegions.Count > 0)
+                    {
+                        byte[] finalBytes;
+                        if (blackouts.Length > 0)
+                        {
+                            var suffix = Encoding.Latin1.GetBytes("\nQ\n" + blackouts);
+                            finalBytes = CombineBytes(QPrefixBytes, rewritten, suffix);
+                        }
+                        else
+                        {
+                            finalBytes = rewritten;
+                        }
+                        doc.SetPageContentBytes(pageIdx, finalBytes, compress: true);
+                    }
                 }
             }
 
@@ -313,21 +404,36 @@ public static class PdfRedactor
         ref PdfTextInterpreter.GraphicsState state,
         List<Regex> patterns,
         List<RegionTarget> regions,
-        List<PdfFilledRect> existingDarkRects,
+        LazyDarkRects existingDarkRects,
         RedactionOptions options,
         StringBuilder blackouts,
         List<string> samples,
         HashSet<int> visitedForms,
         Dictionary<PdfDictionary, Dictionary<string, PdfFontInfo>> fontCache,
+        RedactionScratch scratch,
         int depth)
     {
         var span = raw.AsSpan();
         var lexer = new PdfLexer(span, 0);
-        var operands = new List<(PdfToken Token, byte[] RawBytes)>(16);
-        var tokenBuf = new List<PdfToken>(16);
-        var glyphBuf = new List<DecodedGlyph>(64);
-        var stateStack = new Stack<PdfTextInterpreter.GraphicsState>();
-        var output = new StringBuilder(raw.Length);
+        List<PdfToken> operands;
+        Stack<PdfTextInterpreter.GraphicsState> stateStack;
+        ArrayBufferWriter<byte> output;
+
+        if (depth == 0)
+        {
+            operands = scratch.PageOperands;
+            operands.Clear();
+            stateStack = scratch.PageStateStack;
+            stateStack.Clear();
+            output = scratch.PageOutput;
+            output.ResetWrittenCount();
+        }
+        else
+        {
+            operands = new List<PdfToken>(16);
+            stateStack = new Stack<PdfTextInterpreter.GraphicsState>();
+            output = new ArrayBufferWriter<byte>(Math.Max(256, raw.Length + 64));
+        }
 
         Matrix2D tm = Matrix2D.Identity;
         Matrix2D tlm = Matrix2D.Identity;
@@ -342,7 +448,7 @@ public static class PdfRedactor
 
             if (tok.Kind != PdfTokenKind.Keyword)
             {
-                operands.Add((tok, tok.Slice(span).ToArray()));
+                operands.Add(tok);
                 continue;
             }
 
@@ -351,233 +457,232 @@ public static class PdfRedactor
             {
                 int biStart = tok.Start;
                 SkipInlineImage(ref lexer, span);
-                output.Append(Encoding.Latin1.GetString(span.Slice(biStart, lexer.Position - biStart)));
-                output.AppendLine();
+                AppendBytes(output, span.Slice(biStart, lexer.Position - biStart));
+                AppendByte(output, (byte)'\n');
                 operands.Clear();
                 continue;
             }
 
-            string op = Encoding.ASCII.GetString(opSpan);
+            ContentOp opKind = ClassifyOp(opSpan);
 
-            switch (op)
+            switch (opKind)
             {
-                case "q":
+                case ContentOp.SaveState:
                     stateStack.Push(state);
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Q":
+                case ContentOp.RestoreState:
                     if (stateStack.Count > 0)
                         state = stateStack.Pop();
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "cm":
+                case ContentOp.ConcatMatrix:
                     if (operands.Count >= 6)
                     {
                         var m = new Matrix2D(
-                            PdfLexer.ParseDouble(operands[^6].RawBytes),
-                            PdfLexer.ParseDouble(operands[^5].RawBytes),
-                            PdfLexer.ParseDouble(operands[^4].RawBytes),
-                            PdfLexer.ParseDouble(operands[^3].RawBytes),
-                            PdfLexer.ParseDouble(operands[^2].RawBytes),
-                            PdfLexer.ParseDouble(operands[^1].RawBytes));
+                            PdfLexer.ParseDouble(operands[^6].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^5].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^4].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^3].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^2].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^1].Slice(span)));
                         state.Ctm = m.Multiply(state.Ctm);
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "BT":
+                case ContentOp.BeginText:
                     tm = Matrix2D.Identity;
                     tlm = Matrix2D.Identity;
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tf":
+                case ContentOp.SetFont:
                     if (operands.Count >= 2)
                     {
-                        string fontName = PdfLexer.DecodeName(operands[^2].RawBytes);
-                        state.FontSize = PdfLexer.ParseDouble(operands[^1].RawBytes);
+                        string fontName = PdfLexer.DecodeName(operands[^2].Slice(span));
+                        state.FontSize = PdfLexer.ParseDouble(operands[^1].Slice(span));
                         state.Font = PdfTextInterpreter.ResolveFont(doc, resources, fontName, fontCache);
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tc":
+                case ContentOp.SetCharSpacing:
                     if (operands.Count >= 1)
-                        state.CharSpacing = PdfLexer.ParseDouble(operands[^1].RawBytes);
-                    EmitOperation(output, operands, op);
+                        state.CharSpacing = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tw":
+                case ContentOp.SetWordSpacing:
                     if (operands.Count >= 1)
-                        state.WordSpacing = PdfLexer.ParseDouble(operands[^1].RawBytes);
-                    EmitOperation(output, operands, op);
+                        state.WordSpacing = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tz":
+                case ContentOp.SetHorizScaling:
                     if (operands.Count >= 1)
-                        state.HorizontalScaling = PdfLexer.ParseDouble(operands[^1].RawBytes) / 100.0;
-                    EmitOperation(output, operands, op);
+                        state.HorizontalScaling = PdfLexer.ParseDouble(operands[^1].Slice(span)) / 100.0;
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "TL":
+                case ContentOp.SetLeading:
                     if (operands.Count >= 1)
-                        state.Leading = PdfLexer.ParseDouble(operands[^1].RawBytes);
-                    EmitOperation(output, operands, op);
+                        state.Leading = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Ts":
+                case ContentOp.SetRise:
                     if (operands.Count >= 1)
-                        state.Rise = PdfLexer.ParseDouble(operands[^1].RawBytes);
-                    EmitOperation(output, operands, op);
+                        state.Rise = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tm":
+                case ContentOp.SetTextMatrix:
                     if (operands.Count >= 6)
                     {
                         tlm = new Matrix2D(
-                            PdfLexer.ParseDouble(operands[^6].RawBytes),
-                            PdfLexer.ParseDouble(operands[^5].RawBytes),
-                            PdfLexer.ParseDouble(operands[^4].RawBytes),
-                            PdfLexer.ParseDouble(operands[^3].RawBytes),
-                            PdfLexer.ParseDouble(operands[^2].RawBytes),
-                            PdfLexer.ParseDouble(operands[^1].RawBytes));
+                            PdfLexer.ParseDouble(operands[^6].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^5].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^4].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^3].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^2].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^1].Slice(span)));
                         tm = tlm;
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Td":
+                case ContentOp.MoveText:
                     if (operands.Count >= 2)
                     {
-                        double tx = PdfLexer.ParseDouble(operands[^2].RawBytes);
-                        double ty = PdfLexer.ParseDouble(operands[^1].RawBytes);
+                        double tx = PdfLexer.ParseDouble(operands[^2].Slice(span));
+                        double ty = PdfLexer.ParseDouble(operands[^1].Slice(span));
                         tlm = Matrix2D.CreateTranslation(tx, ty).Multiply(tlm);
                         tm = tlm;
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "TD":
+                case ContentOp.MoveTextSetLeading:
                     if (operands.Count >= 2)
                     {
-                        double tx = PdfLexer.ParseDouble(operands[^2].RawBytes);
-                        double ty = PdfLexer.ParseDouble(operands[^1].RawBytes);
+                        double tx = PdfLexer.ParseDouble(operands[^2].Slice(span));
+                        double ty = PdfLexer.ParseDouble(operands[^1].Slice(span));
                         state.Leading = -ty;
                         tlm = Matrix2D.CreateTranslation(tx, ty).Multiply(tlm);
                         tm = tlm;
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "T*":
+                case ContentOp.NextLine:
                     tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                     tm = tlm;
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
 
-                case "Tj":
-                case "'":
-                case "\"":
+                case ContentOp.ShowText:
+                case ContentOp.MoveShowText:
+                case ContentOp.SetSpacingShowText:
                 {
-                    if (op == "'")
+                    if (opKind == ContentOp.MoveShowText)
                     {
                         tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                         tm = tlm;
                     }
-                    else if (op == "\"" && operands.Count >= 3)
+                    else if (opKind == ContentOp.SetSpacingShowText && operands.Count >= 3)
                     {
-                        state.WordSpacing = PdfLexer.ParseDouble(operands[^3].RawBytes);
-                        state.CharSpacing = PdfLexer.ParseDouble(operands[^2].RawBytes);
+                        state.WordSpacing = PdfLexer.ParseDouble(operands[^3].Slice(span));
+                        state.CharSpacing = PdfLexer.ParseDouble(operands[^2].Slice(span));
                         tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                         tm = tlm;
                     }
 
-                    TrackedRun? run = operands.Count >= 1
-                        ? InterpretShowStringGlyphs(operands[^1].Token, span, ref state, ref tm, glyphBuf)
-                        : null;
-
-                    if (run is not null)
+                    scratch.TrackedGlyphs.Clear();
+                    if (operands.Count >= 1
+                        && TryInterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, scratch.GlyphBuf, scratch.TrackedGlyphs, out TrackedRun run))
                     {
                         HandleTrackedRunRedaction(
-                            doc, pageIndex, depth, op, operands, run, state,
+                            doc, pageIndex, depth, opKind, opSpan, operands, span, run, state,
                             patterns, regions, existingDarkRects, options,
-                            blackouts, samples, output,
+                            blackouts, samples, output, scratch,
                             ref removedCount, ref subRunsSplit, ref cachedHelveticaName);
                     }
                     else
                     {
-                        EmitOperation(output, operands, op);
+                        EmitOperation(output, operands, span, opSpan);
                     }
                     break;
                 }
 
-                case "TJ":
+                case ContentOp.ShowTextArray:
                 {
-                    tokenBuf.Clear();
-                    for (int i = 0; i < operands.Count; i++)
-                        tokenBuf.Add(operands[i].Token);
-
-                    TrackedRun? run = InterpretShowArrayGlyphs(tokenBuf, span, ref state, ref tm, glyphBuf);
-
-                    if (run is not null)
+                    scratch.TrackedGlyphs.Clear();
+                    if (TryInterpretShowArrayGlyphs(operands, span, ref state, ref tm, scratch.GlyphBuf, scratch.TrackedGlyphs, scratch.RunTextSb, out TrackedRun run))
                     {
                         HandleTrackedRunRedaction(
-                            doc, pageIndex, depth, op, operands, run, state,
+                            doc, pageIndex, depth, opKind, opSpan, operands, span, run, state,
                             patterns, regions, existingDarkRects, options,
-                            blackouts, samples, output,
+                            blackouts, samples, output, scratch,
                             ref removedCount, ref subRunsSplit, ref cachedHelveticaName);
                     }
                     else
                     {
-                        EmitOperation(output, operands, op);
+                        EmitOperation(output, operands, span, opSpan);
                     }
                     break;
                 }
 
-                case "Do":
+                case ContentOp.InvokeXObject:
                 {
                     if (operands.Count >= 1 && resources is not null && depth < MaxFormRecursionDepth)
                     {
-                        string xobjName = PdfLexer.DecodeName(operands[^1].RawBytes);
+                        string xobjName = PdfLexer.DecodeName(operands[^1].Slice(span));
                         var (formRemoved, formSplit) = TryRedactFormXObject(
                             doc, pageIndex, resources, xobjName, state,
                             patterns, regions, existingDarkRects, options, blackouts, samples,
-                            visitedForms, fontCache, depth);
+                            visitedForms, fontCache, scratch, depth);
                         removedCount += formRemoved;
                         subRunsSplit += formSplit;
                     }
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
                 }
 
                 default:
-                    EmitOperation(output, operands, op);
+                    EmitOperation(output, operands, span, opSpan);
                     break;
             }
 
             operands.Clear();
         }
 
-        return (Encoding.Latin1.GetBytes(output.ToString()), removedCount, subRunsSplit);
+        if (removedCount == 0 && !(depth == 0 && regions.Count > 0))
+            return ([], 0, 0);
+
+        return (output.WrittenSpan.ToArray(), removedCount, subRunsSplit);
     }
 
     private static void HandleTrackedRunRedaction(
         PdfDocument doc,
         int pageIndex,
         int depth,
-        string op,
-        List<(PdfToken Token, byte[] RawBytes)> operands,
+        ContentOp opKind,
+        ReadOnlySpan<byte> opSpan,
+        List<PdfToken> operands,
+        ReadOnlySpan<byte> streamSpan,
         TrackedRun run,
         PdfTextInterpreter.GraphicsState state,
         List<Regex> patterns,
         List<RegionTarget> regions,
-        List<PdfFilledRect> existingDarkRects,
+        LazyDarkRects existingDarkRects,
         RedactionOptions options,
         StringBuilder blackouts,
         List<string> samples,
-        StringBuilder output,
+        ArrayBufferWriter<byte> output,
+        RedactionScratch scratch,
         ref int removedCount,
         ref int subRunsSplit,
         ref PdfName? cachedHelveticaName)
@@ -585,21 +690,25 @@ public static class PdfRedactor
         int n = run.Glyphs.Count;
         if (n == 0)
         {
-            EmitOperation(output, operands, op);
+            EmitOperation(output, operands, streamSpan, opSpan);
             return;
         }
 
-        var redacted = new bool[n];
-        var patternMatched = new bool[n];
+        scratch.EnsureFlagCapacity(n);
+        bool[] redacted = scratch.RedactedFlags;
+        bool[] patternMatched = scratch.PatternMatchedFlags;
         bool anyRedacted = false;
         bool anyPatternMatch = false;
 
         // 1. Mark glyphs overlapping any regex match span [mStart, mEnd)
         if (!string.IsNullOrEmpty(run.Text) && patterns.Count > 0)
         {
-            foreach (var rx in patterns)
+            for (int p = 0; p < patterns.Count; p++)
             {
-                foreach (Match m in rx.Matches(run.Text))
+                var rx = patterns[p];
+                if (!rx.IsMatch(run.Text)) continue;
+
+                for (Match m = rx.Match(run.Text); m.Success; m = m.NextMatch())
                 {
                     if (m.Length == 0) continue;
                     int mStart = m.Index;
@@ -626,7 +735,9 @@ public static class PdfRedactor
         // 2. Mark glyphs intersecting any RedactionBox region
         if (regions.Count > 0)
         {
-            var regionSample = !anyPatternMatch && samples.Count < 25 ? new StringBuilder() : null;
+            bool captureSample = !anyPatternMatch && samples.Count < 25;
+            if (captureSample) scratch.RegionSampleSb.Clear();
+
             for (int i = 0; i < n; i++)
             {
                 var g = run.Glyphs[i];
@@ -637,33 +748,34 @@ public static class PdfRedactor
                     {
                         redacted[i] = true;
                         anyRedacted = true;
-                        regionSample?.Append(g.Unicode);
+                        if (captureSample) scratch.RegionSampleSb.Append(g.Unicode);
                         break;
                     }
                 }
             }
-            if (regionSample is { Length: > 0 } && samples.Count < 25)
-                samples.Add(regionSample.ToString());
+            if (captureSample && scratch.RegionSampleSb.Length > 0 && samples.Count < 25)
+                samples.Add(scratch.RegionSampleSb.ToString());
         }
 
         if (!anyRedacted)
         {
-            EmitOperation(output, operands, op);
+            EmitOperation(output, operands, streamSpan, opSpan);
             return;
         }
 
         // 3. When remediating a run that already matched PII/region AND sits under a pre-existing
         //    opaque dark rectangle (fake redaction), also excise sibling glyphs of this matched run
         //    trapped under that dark rectangle so no covered text remains orphaned underneath it.
-        if (existingDarkRects.Count > 0)
+        var darkRects = existingDarkRects.GetOrScan();
+        if (darkRects.Count > 0)
         {
             for (int i = 0; i < n; i++)
             {
                 if (redacted[i]) continue;
                 var g = run.Glyphs[i];
-                for (int d = 0; d < existingDarkRects.Count; d++)
+                for (int d = 0; d < darkRects.Count; d++)
                 {
-                    var dr = existingDarkRects[d];
+                    var dr = darkRects[d];
                     if (RectsOverlapWithTolerance(g.DevX, g.DevY, g.DevW, g.DevH, dr.X, dr.Y, dr.Width, dr.Height, AuditOverlapTolerance))
                     {
                         redacted[i] = true;
@@ -681,10 +793,17 @@ public static class PdfRedactor
         }
 
         // Preserve line advance / spacing semantics for ' and " before emitting replacement or split TJ
-        if (op == "'")
-            output.AppendLine("T*");
-        else if (op == "\"" && operands.Count >= 3)
-            output.AppendLine($"{Encoding.Latin1.GetString(operands[^3].RawBytes)} Tw {Encoding.Latin1.GetString(operands[^2].RawBytes)} Tc T*");
+        if (opKind == ContentOp.MoveShowText)
+        {
+            AppendBytes(output, "T*\n"u8);
+        }
+        else if (opKind == ContentOp.SetSpacingShowText && operands.Count >= 3)
+        {
+            AppendBytes(output, operands[^3].Slice(streamSpan));
+            AppendBytes(output, " Tw "u8);
+            AppendBytes(output, operands[^2].Slice(streamSpan));
+            AppendBytes(output, " Tc T*\n"u8);
+        }
 
         if (redactedCount == n)
         {
@@ -713,7 +832,6 @@ public static class PdfRedactor
                     continue;
                 }
 
-                int spanStart = idx;
                 bool spanHasPattern = false;
                 double minX = double.PositiveInfinity;
                 double minY = double.PositiveInfinity;
@@ -736,7 +854,7 @@ public static class PdfRedactor
             }
         }
 
-        EmitSplitRun(doc, pageIndex, depth, run, redacted, state, options, output, ref cachedHelveticaName);
+        EmitSplitRun(doc, pageIndex, depth, run, redacted, state, options, output, scratch, ref cachedHelveticaName);
     }
 
     private static void EmitSplitRun(
@@ -747,7 +865,8 @@ public static class PdfRedactor
         bool[] redacted,
         PdfTextInterpreter.GraphicsState state,
         RedactionOptions options,
-        StringBuilder output,
+        ArrayBufferWriter<byte> output,
+        RedactionScratch scratch,
         ref PdfName? cachedHelveticaName)
     {
         bool emitInlineLabel = !string.IsNullOrEmpty(options.ReplacementLabel)
@@ -755,7 +874,7 @@ public static class PdfRedactor
 
         if (!emitInlineLabel)
         {
-            EmitSingleSplitTjArray(run, redacted, state, output);
+            EmitSingleSplitTjArray(run, redacted, state, output, scratch);
             return;
         }
 
@@ -764,14 +883,16 @@ public static class PdfRedactor
         // so any subsequent preserved suffix stays at its exact original horizontal position.
         int n = run.Glyphs.Count;
         double pendingAdj = 0.0;
-        var tjItems = new List<string>(16);
-        var curBytes = new List<byte>(64);
+        var tjItems = scratch.TjItems;
+        var curBytes = scratch.CurBytes;
+        tjItems.Clear();
+        curBytes.Clear();
         bool curPreferHex = state.Font.IsComposite;
 
         void FlushBytes()
         {
             if (curBytes.Count == 0) return;
-            tjItems.Add(FormatPdfStringBytes(curBytes, state.Font.IsComposite || curPreferHex));
+            tjItems.Add(FormatPdfStringBytes(curBytes, state.Font.IsComposite || curPreferHex, scratch.FormatSb));
             curBytes.Clear();
         }
 
@@ -790,13 +911,13 @@ public static class PdfRedactor
             FlushAdj();
             if (tjItems.Count > 0)
             {
-                output.Append('[');
+                AppendByte(output, (byte)'[');
                 for (int k = 0; k < tjItems.Count; k++)
                 {
-                    if (k > 0) output.Append(' ');
-                    output.Append(tjItems[k]);
+                    if (k > 0) AppendByte(output, (byte)' ');
+                    AppendLatin1(output, tjItems[k]);
                 }
-                output.AppendLine("] TJ");
+                AppendBytes(output, "] TJ\n"u8);
                 tjItems.Clear();
             }
         }
@@ -819,7 +940,9 @@ public static class PdfRedactor
                 }
                 if (curBytes.Count == 0)
                     curPreferHex = state.Font.IsComposite || g.FromHexString;
-                curBytes.AddRange(g.RawBytes);
+                var rawSlice = g.RawSlice.Span;
+                for (int b = 0; b < rawSlice.Length; b++)
+                    curBytes.Add(rawSlice[b]);
                 i++;
                 continue;
             }
@@ -844,11 +967,15 @@ public static class PdfRedactor
 
             // Emit ReplacementLabel safely (never emitting Latin1 under a Type0/CID font)
             EmitRedactedReplacement(doc, pageIndex, depth, state, options, output, ref cachedHelveticaName);
-            double labelAdvance = MeasureReplacementLabelAdvance(options.ReplacementLabel, state, useHelveticaFallback: state.Font.IsComposite);
+            double labelAdvance = MeasureReplacementLabelAdvance(options.ReplacementLabel, state, useHelveticaFallback: state.Font.IsComposite, scratch.LabelGlyphBuf);
             double remainingAdvance = gapAdvance - labelAdvance;
             double remainingAdj = AdvanceToTjAdjustment(remainingAdvance, state);
             if (Math.Abs(remainingAdj) > 1e-4)
-                output.AppendLine($"[{F(remainingAdj)}] TJ");
+            {
+                AppendByte(output, (byte)'[');
+                AppendLatin1(output, F(remainingAdj));
+                AppendBytes(output, "] TJ\n"u8);
+            }
         }
 
         if (Math.Abs(run.TrailingKerning) > 1e-4)
@@ -861,17 +988,20 @@ public static class PdfRedactor
         TrackedRun run,
         bool[] redacted,
         PdfTextInterpreter.GraphicsState state,
-        StringBuilder output)
+        ArrayBufferWriter<byte> output,
+        RedactionScratch scratch)
     {
-        var tjItems = new List<string>(16);
-        var curBytes = new List<byte>(64);
+        var tjItems = scratch.TjItems;
+        var curBytes = scratch.CurBytes;
+        tjItems.Clear();
+        curBytes.Clear();
         bool curPreferHex = state.Font.IsComposite;
         double pendingAdj = 0.0;
 
         void FlushBytes()
         {
             if (curBytes.Count == 0) return;
-            tjItems.Add(FormatPdfStringBytes(curBytes, state.Font.IsComposite || curPreferHex));
+            tjItems.Add(FormatPdfStringBytes(curBytes, state.Font.IsComposite || curPreferHex, scratch.FormatSb));
             curBytes.Clear();
         }
 
@@ -907,7 +1037,9 @@ public static class PdfRedactor
                 }
                 if (curBytes.Count == 0)
                     curPreferHex = state.Font.IsComposite || g.FromHexString;
-                curBytes.AddRange(g.RawBytes);
+                var rawSlice = g.RawSlice.Span;
+                for (int b = 0; b < rawSlice.Length; b++)
+                    curBytes.Add(rawSlice[b]);
             }
         }
 
@@ -918,13 +1050,13 @@ public static class PdfRedactor
 
         if (tjItems.Count > 0)
         {
-            output.Append('[');
+            AppendByte(output, (byte)'[');
             for (int k = 0; k < tjItems.Count; k++)
             {
-                if (k > 0) output.Append(' ');
-                output.Append(tjItems[k]);
+                if (k > 0) AppendByte(output, (byte)' ');
+                AppendLatin1(output, tjItems[k]);
             }
-            output.AppendLine("] TJ");
+            AppendBytes(output, "] TJ\n"u8);
         }
     }
 
@@ -936,12 +1068,13 @@ public static class PdfRedactor
         PdfTextInterpreter.GraphicsState currentState,
         List<Regex> patterns,
         List<RegionTarget> regions,
-        List<PdfFilledRect> existingDarkRects,
+        LazyDarkRects existingDarkRects,
         RedactionOptions options,
         StringBuilder blackouts,
         List<string> samples,
         HashSet<int> visitedForms,
         Dictionary<PdfDictionary, Dictionary<string, PdfFontInfo>> fontCache,
+        RedactionScratch scratch,
         int depth)
     {
         if (doc.Resolve(parentResources["XObject"]) is not PdfDictionary xobjects)
@@ -976,7 +1109,7 @@ public static class PdfRedactor
             var (rewrittenForm, formRemoved, formSplit) = ProcessContentStream(
                 doc, pageIndex, formBytes, formResources, ref formState,
                 patterns, regions, existingDarkRects, options, blackouts, samples,
-                visitedForms, fontCache, depth + 1);
+                visitedForms, fontCache, scratch, depth + 1);
 
             if (formRemoved > 0)
             {
@@ -1032,6 +1165,7 @@ public static class PdfRedactor
         var lexer = new PdfLexer(span, 0);
         var operands = new List<PdfToken>(16);
         var glyphBuf = new List<DecodedGlyph>(64);
+        var runTextSb = new StringBuilder(128);
         var stateStack = new Stack<PdfTextInterpreter.GraphicsState>();
 
         Matrix2D tm = Matrix2D.Identity;
@@ -1056,18 +1190,17 @@ public static class PdfRedactor
                 continue;
             }
 
-            string op = Encoding.ASCII.GetString(opSpan);
-            switch (op)
+            switch (ClassifyOp(opSpan))
             {
-                case "q":
+                case ContentOp.SaveState:
                     stateStack.Push(state);
                     break;
 
-                case "Q":
+                case ContentOp.RestoreState:
                     if (stateStack.Count > 0) state = stateStack.Pop();
                     break;
 
-                case "cm":
+                case ContentOp.ConcatMatrix:
                     if (operands.Count >= 6)
                     {
                         var m = new Matrix2D(
@@ -1081,12 +1214,12 @@ public static class PdfRedactor
                     }
                     break;
 
-                case "BT":
+                case ContentOp.BeginText:
                     tm = Matrix2D.Identity;
                     tlm = Matrix2D.Identity;
                     break;
 
-                case "Tf":
+                case ContentOp.SetFont:
                     if (operands.Count >= 2)
                     {
                         string fontName = PdfLexer.DecodeName(operands[^2].Slice(span));
@@ -1095,32 +1228,32 @@ public static class PdfRedactor
                     }
                     break;
 
-                case "Tc":
+                case ContentOp.SetCharSpacing:
                     if (operands.Count >= 1)
                         state.CharSpacing = PdfLexer.ParseDouble(operands[^1].Slice(span));
                     break;
 
-                case "Tw":
+                case ContentOp.SetWordSpacing:
                     if (operands.Count >= 1)
                         state.WordSpacing = PdfLexer.ParseDouble(operands[^1].Slice(span));
                     break;
 
-                case "Tz":
+                case ContentOp.SetHorizScaling:
                     if (operands.Count >= 1)
                         state.HorizontalScaling = PdfLexer.ParseDouble(operands[^1].Slice(span)) / 100.0;
                     break;
 
-                case "TL":
+                case ContentOp.SetLeading:
                     if (operands.Count >= 1)
                         state.Leading = PdfLexer.ParseDouble(operands[^1].Slice(span));
                     break;
 
-                case "Ts":
+                case ContentOp.SetRise:
                     if (operands.Count >= 1)
                         state.Rise = PdfLexer.ParseDouble(operands[^1].Slice(span));
                     break;
 
-                case "Td":
+                case ContentOp.MoveText:
                     if (operands.Count >= 2)
                     {
                         double tx = PdfLexer.ParseDouble(operands[^2].Slice(span));
@@ -1130,7 +1263,7 @@ public static class PdfRedactor
                     }
                     break;
 
-                case "TD":
+                case ContentOp.MoveTextSetLeading:
                     if (operands.Count >= 2)
                     {
                         double tx = PdfLexer.ParseDouble(operands[^2].Slice(span));
@@ -1141,7 +1274,7 @@ public static class PdfRedactor
                     }
                     break;
 
-                case "Tm":
+                case ContentOp.SetTextMatrix:
                     if (operands.Count >= 6)
                     {
                         tlm = new Matrix2D(
@@ -1155,50 +1288,54 @@ public static class PdfRedactor
                     }
                     break;
 
-                case "T*":
+                case ContentOp.NextLine:
                     tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                     tm = tlm;
                     break;
 
-                case "Tj":
+                case ContentOp.ShowText:
                     if (operands.Count >= 1)
                     {
-                        var run = InterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf);
-                        if (run is not null) runs.Add(run);
+                        var tracked = new List<TrackedGlyph>();
+                        if (TryInterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf, tracked, out TrackedRun run))
+                            runs.Add(run);
                     }
                     break;
 
-                case "'":
+                case ContentOp.MoveShowText:
                     tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                     tm = tlm;
                     if (operands.Count >= 1)
                     {
-                        var run = InterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf);
-                        if (run is not null) runs.Add(run);
+                        var tracked = new List<TrackedGlyph>();
+                        if (TryInterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf, tracked, out TrackedRun run))
+                            runs.Add(run);
                     }
                     break;
 
-                case "\"":
+                case ContentOp.SetSpacingShowText:
                     if (operands.Count >= 3)
                     {
                         state.WordSpacing = PdfLexer.ParseDouble(operands[^3].Slice(span));
                         state.CharSpacing = PdfLexer.ParseDouble(operands[^2].Slice(span));
                         tlm = Matrix2D.CreateTranslation(0, -state.Leading).Multiply(tlm);
                         tm = tlm;
-                        var run = InterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf);
-                        if (run is not null) runs.Add(run);
+                        var tracked = new List<TrackedGlyph>();
+                        if (TryInterpretShowStringGlyphs(operands[^1], span, ref state, ref tm, glyphBuf, tracked, out TrackedRun run))
+                            runs.Add(run);
                     }
                     break;
 
-                case "TJ":
+                case ContentOp.ShowTextArray:
                     if (operands.Count > 0)
                     {
-                        var run = InterpretShowArrayGlyphs(operands, span, ref state, ref tm, glyphBuf);
-                        if (run is not null) runs.Add(run);
+                        var tracked = new List<TrackedGlyph>(32);
+                        if (TryInterpretShowArrayGlyphs(operands, span, ref state, ref tm, glyphBuf, tracked, runTextSb, out TrackedRun run))
+                            runs.Add(run);
                     }
                     break;
 
-                case "Do":
+                case ContentOp.InvokeXObject:
                     if (operands.Count >= 1 && resources is not null && depth < MaxFormRecursionDepth)
                     {
                         string xobjName = PdfLexer.DecodeName(operands[^1].Slice(span));
@@ -1240,24 +1377,234 @@ public static class PdfRedactor
         }
     }
 
-    private static TrackedRun? InterpretShowStringGlyphs(
+    private static void CollectDarkRectsFromStream(
+        PdfDocument doc,
+        byte[] contentBytes,
+        PdfDictionary? resources,
+        ref PdfTextInterpreter.GraphicsState state,
+        List<PdfFilledRect> darkRects,
+        HashSet<int> visitedForms,
+        int depth)
+    {
+        var span = contentBytes.AsSpan();
+        var lexer = new PdfLexer(span, 0);
+        var operands = new List<PdfToken>(16);
+        var stateStack = new Stack<PdfTextInterpreter.GraphicsState>();
+        var pendingRects = new List<(double X, double Y, double W, double H)>();
+
+        while (!lexer.IsAtEnd)
+        {
+            var tok = lexer.NextToken();
+            if (tok.Kind == PdfTokenKind.Eof) break;
+
+            if (tok.Kind != PdfTokenKind.Keyword)
+            {
+                operands.Add(tok);
+                continue;
+            }
+
+            var opSpan = tok.Slice(span);
+            if (opSpan.SequenceEqual("BI"u8))
+            {
+                SkipInlineImage(ref lexer, span);
+                operands.Clear();
+                continue;
+            }
+
+            int len = opSpan.Length;
+            if (len == 1)
+            {
+                switch (opSpan[0])
+                {
+                    case (byte)'q':
+                        stateStack.Push(state);
+                        break;
+                    case (byte)'Q':
+                        if (stateStack.Count > 0) state = stateStack.Pop();
+                        break;
+                    case (byte)'g':
+                        if (operands.Count >= 1)
+                            state.IsDarkFill = PdfLexer.ParseDouble(operands[^1].Slice(span)) <= 0.18;
+                        break;
+                    case (byte)'k':
+                        if (operands.Count >= 4)
+                            state.IsDarkFill = PdfLexer.ParseDouble(operands[^1].Slice(span)) >= 0.82;
+                        break;
+                    case (byte)'f':
+                    case (byte)'F':
+                    case (byte)'B':
+                        FlushPendingDarkRects(ref state, pendingRects, darkRects);
+                        break;
+                    case (byte)'S':
+                    case (byte)'s':
+                    case (byte)'n':
+                        pendingRects.Clear();
+                        break;
+                }
+            }
+            else if (len == 2)
+            {
+                byte b0 = opSpan[0];
+                byte b1 = opSpan[1];
+                if (b0 == (byte)'c' && b1 == (byte)'m')
+                {
+                    if (operands.Count >= 6)
+                    {
+                        var m = new Matrix2D(
+                            PdfLexer.ParseDouble(operands[^6].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^5].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^4].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^3].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^2].Slice(span)),
+                            PdfLexer.ParseDouble(operands[^1].Slice(span)));
+                        state.Ctm = m.Multiply(state.Ctm);
+                    }
+                }
+                else if (b0 == (byte)'r' && b1 == (byte)'g')
+                {
+                    if (operands.Count >= 3)
+                    {
+                        double r = PdfLexer.ParseDouble(operands[^3].Slice(span));
+                        double g = PdfLexer.ParseDouble(operands[^2].Slice(span));
+                        double b = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                        state.IsDarkFill = r <= 0.18 && g <= 0.18 && b <= 0.18;
+                    }
+                }
+                else if (b0 == (byte)'s' && b1 == (byte)'c')
+                {
+                    UpdateScDarkFill(operands, span, ref state);
+                }
+                else if (b0 == (byte)'r' && b1 == (byte)'e')
+                {
+                    if (operands.Count >= 4)
+                    {
+                        double rx = PdfLexer.ParseDouble(operands[^4].Slice(span));
+                        double ry = PdfLexer.ParseDouble(operands[^3].Slice(span));
+                        double rw = PdfLexer.ParseDouble(operands[^2].Slice(span));
+                        double rh = PdfLexer.ParseDouble(operands[^1].Slice(span));
+                        if (rw < 0) { rx += rw; rw = -rw; }
+                        if (rh < 0) { ry += rh; rh = -rh; }
+                        pendingRects.Add((rx, ry, rw, rh));
+                    }
+                }
+                else if ((b0 == (byte)'f' || b0 == (byte)'B') && b1 == (byte)'*')
+                {
+                    FlushPendingDarkRects(ref state, pendingRects, darkRects);
+                }
+                else if (b0 == (byte)'D' && b1 == (byte)'o')
+                {
+                    if (operands.Count >= 1 && resources is not null && depth < MaxFormRecursionDepth)
+                    {
+                        string xobjName = PdfLexer.DecodeName(operands[^1].Slice(span));
+                        if (doc.Resolve(resources["XObject"]) is PdfDictionary xobjects
+                            && xobjects[xobjName] is PdfObject rawEntry)
+                        {
+                            int? objNum = rawEntry is PdfIndirectRef ir ? ir.ObjectNumber : null;
+                            if (doc.Resolve(rawEntry) is PdfStream xobjStream
+                                && string.Equals(xobjStream.Dictionary.GetName("Subtype"), "Form", StringComparison.Ordinal)
+                                && (!objNum.HasValue || visitedForms.Add(objNum.Value)))
+                            {
+                                try
+                                {
+                                    byte[] formBytes = xobjStream.GetDecodedBytes();
+                                    if (formBytes.Length > 0)
+                                    {
+                                        var formState = state;
+                                        if (doc.Resolve(xobjStream.Dictionary["Matrix"]) is PdfArray matrixArr && matrixArr.Count >= 6)
+                                        {
+                                            var formMatrix = Matrix2D.FromArray(matrixArr.ToDoubleArray());
+                                            formState.Ctm = formMatrix.Multiply(formState.Ctm);
+                                        }
+                                        var formResources = doc.Resolve(xobjStream.Dictionary["Resources"]) as PdfDictionary ?? resources;
+                                        CollectDarkRectsFromStream(doc, formBytes, formResources, ref formState, darkRects, visitedForms, depth + 1);
+                                    }
+                                }
+                                finally
+                                {
+                                    if (objNum.HasValue)
+                                        visitedForms.Remove(objNum.Value);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else if (len == 3 && opSpan.SequenceEqual("scn"u8))
+            {
+                UpdateScDarkFill(operands, span, ref state);
+            }
+
+            operands.Clear();
+        }
+    }
+
+    private static void UpdateScDarkFill(
+        List<PdfToken> operands,
+        ReadOnlySpan<byte> span,
+        ref PdfTextInterpreter.GraphicsState state)
+    {
+        if (operands.Count == 1)
+            state.IsDarkFill = PdfLexer.ParseDouble(operands[^1].Slice(span)) <= 0.18;
+        else if (operands.Count == 3)
+        {
+            double r = PdfLexer.ParseDouble(operands[^3].Slice(span));
+            double g = PdfLexer.ParseDouble(operands[^2].Slice(span));
+            double b = PdfLexer.ParseDouble(operands[^1].Slice(span));
+            state.IsDarkFill = r <= 0.18 && g <= 0.18 && b <= 0.18;
+        }
+        else if (operands.Count >= 4)
+        {
+            state.IsDarkFill = PdfLexer.ParseDouble(operands[^1].Slice(span)) >= 0.82;
+        }
+    }
+
+    private static void FlushPendingDarkRects(
+        ref PdfTextInterpreter.GraphicsState state,
+        List<(double X, double Y, double W, double H)> pendingRects,
+        List<PdfFilledRect> darkRects)
+    {
+        if (state.IsDarkFill && pendingRects.Count > 0)
+        {
+            for (int i = 0; i < pendingRects.Count; i++)
+            {
+                var pr = pendingRects[i];
+                var dev = state.Ctm.TransformRect(pr.X, pr.Y, pr.W, pr.H);
+                if (dev.Width >= 8 && dev.Height >= 5)
+                    darkRects.Add(new PdfFilledRect(dev.X, dev.Y, dev.Width, dev.Height, IsDark: true));
+            }
+        }
+        pendingRects.Clear();
+    }
+
+    private static bool TryInterpretShowStringGlyphs(
         PdfToken stringToken,
         ReadOnlySpan<byte> streamSpan,
         ref PdfTextInterpreter.GraphicsState state,
         ref Matrix2D tm,
-        List<DecodedGlyph> glyphBuf)
+        List<DecodedGlyph> glyphBuf,
+        List<TrackedGlyph> tracked,
+        out TrackedRun run)
     {
         bool isHex = stringToken.Kind == PdfTokenKind.HexString;
         byte[] rawBytes = PdfTextInterpreter.DecodeStringToken(stringToken, streamSpan);
-        if (rawBytes.Length == 0) return null;
+        if (rawBytes.Length == 0)
+        {
+            run = default;
+            return false;
+        }
 
         glyphBuf.Clear();
         string decodedText = state.Font.DecodeString(rawBytes, glyphBuf);
-        if (glyphBuf.Count == 0) return null;
+        if (glyphBuf.Count == 0)
+        {
+            run = default;
+            return false;
+        }
 
         Matrix2D startTm = tm;
         Matrix2D textToDevice = startTm.Multiply(state.Ctm);
-        var tracked = new List<TrackedGlyph>(glyphBuf.Count);
+        if (tracked.Capacity < glyphBuf.Count)
+            tracked.Capacity = glyphBuf.Count;
 
         double cursor = 0.0;
         int bytePos = 0;
@@ -1267,7 +1614,7 @@ public static class PdfRedactor
         {
             var g = glyphBuf[i];
             int take = Math.Min(g.ByteLength, rawBytes.Length - bytePos);
-            byte[] rawSlice = take > 0 ? rawBytes.AsSpan(bytePos, take).ToArray() : [];
+            ReadOnlyMemory<byte> rawSlice = take > 0 ? rawBytes.AsMemory(bytePos, take) : ReadOnlyMemory<byte>.Empty;
             bytePos += take;
 
             double startOffset = cursor;
@@ -1279,7 +1626,7 @@ public static class PdfRedactor
 
             var devBox = ComputeGlyphDeviceBox(startOffset, advance, textToDevice, state);
             tracked.Add(new TrackedGlyph(
-                RawBytes: rawSlice,
+                RawSlice: rawSlice,
                 Code: g.Code,
                 ByteLength: g.ByteLength,
                 Unicode: g.Unicode,
@@ -1299,29 +1646,30 @@ public static class PdfRedactor
         }
 
         var runBox = ComputeRunDeviceBox(cursor, textToDevice, state);
-        return new TrackedRun
-        {
-            Text = decodedText,
-            X = runBox.X,
-            Y = runBox.Y,
-            Width = runBox.Width,
-            Height = runBox.Height,
-            Glyphs = tracked,
-            TrailingKerning = 0.0
-        };
+        run = new TrackedRun(
+            Text: decodedText,
+            X: runBox.X,
+            Y: runBox.Y,
+            Width: runBox.Width,
+            Height: runBox.Height,
+            Glyphs: tracked,
+            TrailingKerning: 0.0);
+        return true;
     }
 
-    private static TrackedRun? InterpretShowArrayGlyphs(
+    private static bool TryInterpretShowArrayGlyphs(
         List<PdfToken> operands,
         ReadOnlySpan<byte> streamSpan,
         ref PdfTextInterpreter.GraphicsState state,
         ref Matrix2D tm,
-        List<DecodedGlyph> glyphBuf)
+        List<DecodedGlyph> glyphBuf,
+        List<TrackedGlyph> tracked,
+        StringBuilder runTextSb,
+        out TrackedRun run)
     {
         Matrix2D startTm = tm;
         Matrix2D textToDevice = startTm.Multiply(state.Ctm);
-        var sb = new StringBuilder();
-        var tracked = new List<TrackedGlyph>(32);
+        runTextSb.Clear();
 
         double cursor = 0.0;
         double pendingKerning = 0.0;
@@ -1338,14 +1686,14 @@ public static class PdfRedactor
 
                 glyphBuf.Clear();
                 string part = state.Font.DecodeString(rawBytes, glyphBuf);
-                sb.Append(part);
+                runTextSb.Append(part);
 
                 int bytePos = 0;
                 for (int k = 0; k < glyphBuf.Count; k++)
                 {
                     var g = glyphBuf[k];
                     int take = Math.Min(g.ByteLength, rawBytes.Length - bytePos);
-                    byte[] rawSlice = take > 0 ? rawBytes.AsSpan(bytePos, take).ToArray() : [];
+                    ReadOnlyMemory<byte> rawSlice = take > 0 ? rawBytes.AsMemory(bytePos, take) : ReadOnlyMemory<byte>.Empty;
                     bytePos += take;
 
                     double precKern = pendingKerning;
@@ -1360,7 +1708,7 @@ public static class PdfRedactor
 
                     var devBox = ComputeGlyphDeviceBox(startOffset, advance, textToDevice, state);
                     tracked.Add(new TrackedGlyph(
-                        RawBytes: rawSlice,
+                        RawSlice: rawSlice,
                         Code: g.Code,
                         ByteLength: g.ByteLength,
                         Unicode: g.Unicode,
@@ -1393,19 +1741,21 @@ public static class PdfRedactor
         }
 
         if (tracked.Count == 0)
-            return null;
+        {
+            run = default;
+            return false;
+        }
 
         var runBox = ComputeRunDeviceBox(cursor, textToDevice, state);
-        return new TrackedRun
-        {
-            Text = sb.ToString(),
-            X = runBox.X,
-            Y = runBox.Y,
-            Width = runBox.Width,
-            Height = runBox.Height,
-            Glyphs = tracked,
-            TrailingKerning = pendingKerning
-        };
+        run = new TrackedRun(
+            Text: runTextSb.ToString(),
+            X: runBox.X,
+            Y: runBox.Y,
+            Width: runBox.Width,
+            Height: runBox.Height,
+            Glyphs: tracked,
+            TrailingKerning: pendingKerning);
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -1835,11 +2185,12 @@ public static class PdfRedactor
     private static double MeasureReplacementLabelAdvance(
         string label,
         PdfTextInterpreter.GraphicsState state,
-        bool useHelveticaFallback)
+        bool useHelveticaFallback,
+        List<DecodedGlyph> glyphs)
     {
         var font = useHelveticaFallback ? PdfFontInfo.Fallback("Helvetica") : state.Font;
         byte[] bytes = Encoding.Latin1.GetBytes(label);
-        var glyphs = new List<DecodedGlyph>(bytes.Length);
+        glyphs.Clear();
         font.DecodeString(bytes, glyphs);
 
         double total = 0.0;
@@ -1905,19 +2256,23 @@ public static class PdfRedactor
         return textToDevice.TransformRect(0.0, yBottom, rectW, rectH2);
     }
 
-    private static string FormatPdfStringBytes(List<byte> bytes, bool preferHex)
+    private static string FormatPdfStringBytes(List<byte> bytes, bool preferHex, StringBuilder sb)
     {
+        sb.Clear();
         if (preferHex)
         {
-            var hex = new StringBuilder(bytes.Count * 2 + 2);
-            hex.Append('<');
+            ReadOnlySpan<char> hex = HexChars;
+            sb.Append('<');
             for (int i = 0; i < bytes.Count; i++)
-                hex.Append(bytes[i].ToString("X2", CultureInfo.InvariantCulture));
-            hex.Append('>');
-            return hex.ToString();
+            {
+                byte b = bytes[i];
+                sb.Append(hex[b >> 4]);
+                sb.Append(hex[b & 0xF]);
+            }
+            sb.Append('>');
+            return sb.ToString();
         }
 
-        var sb = new StringBuilder(bytes.Count + 4);
         sb.Append('(');
         for (int i = 0; i < bytes.Count; i++)
         {
@@ -1958,7 +2313,7 @@ public static class PdfRedactor
         int depth,
         PdfTextInterpreter.GraphicsState state,
         RedactionOptions options,
-        StringBuilder output,
+        ArrayBufferWriter<byte> output,
         ref PdfName? cachedHelveticaName)
     {
         if (string.IsNullOrEmpty(options.ReplacementLabel))
@@ -1970,12 +2325,102 @@ public static class PdfRedactor
             {
                 cachedHelveticaName ??= doc.EnsureStandardFont(pageIndex, "Helvetica");
                 string fs = F(state.FontSize);
-                output.AppendLine($"{cachedHelveticaName} {fs} Tf ({PdfPageOperations.EscapePdf(options.ReplacementLabel)}) Tj /{state.Font.ResourceName} {fs} Tf");
+                AppendLatin1Line(output, $"{cachedHelveticaName} {fs} Tf ({PdfPageOperations.EscapePdf(options.ReplacementLabel)}) Tj /{state.Font.ResourceName} {fs} Tf");
             }
             return;
         }
 
-        output.AppendLine($"({PdfPageOperations.EscapePdf(options.ReplacementLabel)}) Tj");
+        AppendLatin1Line(output, $"({PdfPageOperations.EscapePdf(options.ReplacementLabel)}) Tj");
+    }
+
+    private static ContentOp ClassifyOp(ReadOnlySpan<byte> op)
+    {
+        if (op.Length == 1)
+        {
+            return op[0] switch
+            {
+                (byte)'q' => ContentOp.SaveState,
+                (byte)'Q' => ContentOp.RestoreState,
+                (byte)'\'' => ContentOp.MoveShowText,
+                (byte)'"' => ContentOp.SetSpacingShowText,
+                _ => ContentOp.Other
+            };
+        }
+
+        if (op.Length == 2)
+        {
+            byte b0 = op[0];
+            byte b1 = op[1];
+            return b0 switch
+            {
+                (byte)'T' => b1 switch
+                {
+                    (byte)'j' => ContentOp.ShowText,
+                    (byte)'J' => ContentOp.ShowTextArray,
+                    (byte)'d' => ContentOp.MoveText,
+                    (byte)'D' => ContentOp.MoveTextSetLeading,
+                    (byte)'m' => ContentOp.SetTextMatrix,
+                    (byte)'f' => ContentOp.SetFont,
+                    (byte)'c' => ContentOp.SetCharSpacing,
+                    (byte)'w' => ContentOp.SetWordSpacing,
+                    (byte)'z' => ContentOp.SetHorizScaling,
+                    (byte)'L' => ContentOp.SetLeading,
+                    (byte)'s' => ContentOp.SetRise,
+                    (byte)'*' => ContentOp.NextLine,
+                    _ => ContentOp.Other
+                },
+                (byte)'c' when b1 == (byte)'m' => ContentOp.ConcatMatrix,
+                (byte)'B' when b1 == (byte)'T' => ContentOp.BeginText,
+                (byte)'D' when b1 == (byte)'o' => ContentOp.InvokeXObject,
+                _ => ContentOp.Other
+            };
+        }
+
+        return ContentOp.Other;
+    }
+
+    private static void EmitOperation(
+        ArrayBufferWriter<byte> output,
+        List<PdfToken> operands,
+        ReadOnlySpan<byte> streamSpan,
+        ReadOnlySpan<byte> opSpan)
+    {
+        for (int i = 0; i < operands.Count; i++)
+        {
+            AppendBytes(output, operands[i].Slice(streamSpan));
+            AppendByte(output, (byte)' ');
+        }
+        AppendBytes(output, opSpan);
+        AppendByte(output, (byte)'\n');
+    }
+
+    private static void AppendBytes(ArrayBufferWriter<byte> writer, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty) return;
+        var dst = writer.GetSpan(bytes.Length);
+        bytes.CopyTo(dst);
+        writer.Advance(bytes.Length);
+    }
+
+    private static void AppendByte(ArrayBufferWriter<byte> writer, byte value)
+    {
+        var dst = writer.GetSpan(1);
+        dst[0] = value;
+        writer.Advance(1);
+    }
+
+    private static void AppendLatin1(ArrayBufferWriter<byte> writer, string text)
+    {
+        if (text.Length == 0) return;
+        var dst = writer.GetSpan(text.Length);
+        int written = Encoding.Latin1.GetBytes(text, dst);
+        writer.Advance(written);
+    }
+
+    private static void AppendLatin1Line(ArrayBufferWriter<byte> writer, string text)
+    {
+        AppendLatin1(writer, text);
+        AppendByte(writer, (byte)'\n');
     }
 
     private static bool RectsOverlapStrict(double x1, double y1, double w1, double h1, double x2, double y2, double w2, double h2) =>
@@ -2016,16 +2461,6 @@ public static class PdfRedactor
         }
 
         lexer.Position = data.Length;
-    }
-
-    private static void EmitOperation(StringBuilder sb, List<(PdfToken Token, byte[] RawBytes)> operands, string op)
-    {
-        foreach (var (_, bytes) in operands)
-        {
-            sb.Append(Encoding.Latin1.GetString(bytes));
-            sb.Append(' ');
-        }
-        sb.AppendLine(op);
     }
 
     private static void AppendBlackoutBox(StringBuilder sb, double x, double y, double w, double h) =>

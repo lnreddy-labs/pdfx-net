@@ -1,6 +1,7 @@
 using System.Text;
 using PdfX.Core.Document;
 using PdfX.Core.Fonts;
+using PdfX.Core.Forms;
 using PdfX.Core.IO;
 using PdfX.Core.Redaction;
 using PdfX.Core.Security;
@@ -336,5 +337,221 @@ public sealed class RealWorldPdfFidelityTests
             using var doc = PdfDocument.Open(sample.Bytes);
             Assert.Equal(1, doc.PageCount);
         }
+    }
+
+    [Fact]
+    public void Pdf20EncryptedAes256R6_InspectsSecurityCleartextMetadataUnlocksAndRoundTrips()
+    {
+        var sample = RealWorldPdfFactory.CreatePdf20EncryptedAes256R6();
+        Assert.StartsWith("%PDF-2.0", Encoding.ASCII.GetString(sample.Bytes, 0, 8));
+
+        using (var doc = PdfDocument.Open(sample.Bytes))
+        {
+            var sec = PdfSecurityHandler.InspectSecurity(doc);
+            Assert.True(sec.IsEncrypted);
+            Assert.Equal(5, sec.Version);
+            Assert.Equal(6, sec.Revision);
+            Assert.Equal(256, sec.KeyLengthBits);
+            Assert.Equal("AES-256", sec.CipherName);
+            Assert.False(sec.EncryptMetadata);
+
+            // Unencrypted XMP /Metadata is readable before unlock
+            var metaStream = Assert.IsType<PdfStream>(doc.Resolve(doc.Catalog!["Metadata"]));
+            Assert.Contains("Visible PDF 2.0 XMP", Encoding.UTF8.GetString(metaStream.GetDecodedBytes()));
+
+            Assert.False(PdfSecurityHandler.TryUnlock(doc, "wrong-password"));
+            Assert.True(PdfSecurityHandler.TryUnlock(doc, "user256"));
+            Assert.False(PdfSecurityHandler.InspectSecurity(doc).IsEncrypted);
+            Assert.Contains("Classified PDF 2.0 AES-256 R6 Payload", doc.ExtractPageText(0));
+
+            // Clean round-trip serialization after unlock
+            byte[] saved = doc.ToArray();
+            using var reloaded = PdfDocument.Open(saved);
+            Assert.Equal(1, reloaded.PageCount);
+            Assert.Contains("Classified PDF 2.0 AES-256 R6 Payload", reloaded.ExtractPageText(0));
+        }
+
+        // Owner password unlocks cleanly too
+        using (var ownerDoc = PdfDocument.Open(sample.Bytes))
+        {
+            Assert.True(PdfSecurityHandler.TryUnlock(ownerDoc, "owner256"));
+            Assert.Contains("Classified PDF 2.0 AES-256 R6 Payload", ownerDoc.ExtractPageText(0));
+        }
+    }
+
+    [Fact]
+    public void MultiObjStmPngUpPredictorXRef_ParsesCleanlyAndPreservesPagesBookmarksFormsAndRoundTrip()
+    {
+        var sample = RealWorldPdfFactory.CreateMultiObjStmPngUpPredictorXRef();
+
+        var parsed = new PdfParser(sample.Bytes).ParseAll();
+        Assert.False(parsed.WasRepaired, string.Join("; ", parsed.RepairWarnings));
+        int objStmCount = parsed.Objects.Values.Count(o => o is PdfStream s && s.Dictionary.GetName("Type") == "ObjStm");
+        Assert.Equal(3, objStmCount);
+
+        using var doc = PdfDocument.Open(sample.Bytes);
+        Assert.False(doc.WasRepaired);
+        Assert.Equal(3, doc.PageCount);
+        Assert.Contains("Multi-ObjStm Page 1", doc.ExtractPageText(0));
+        Assert.Contains("Multi-ObjStm Page 2", doc.ExtractPageText(1));
+        Assert.Contains("Multi-ObjStm Page 3", doc.ExtractPageText(2));
+
+        Assert.Equal(["Section One", "Section Two"], doc.ListBookmarkTitles());
+
+        var fields = PdfAcroForm.ListFields(doc);
+        Assert.Equal(2, fields.Count);
+        Assert.Contains(fields, f => f.Name == "ApplicantName" && f.Value == "Ada Lovelace");
+        Assert.Contains(fields, f => f.Name == "CaseId" && f.Value == "CASE-2026-09");
+
+        // Clean round-trip (both classic and ObjStm/XRef stream)
+        byte[] saved = doc.ToArray(new PdfSaveOptions { UseObjectStreams = true });
+        using var reloaded = PdfDocument.Open(saved);
+        Assert.False(reloaded.WasRepaired);
+        Assert.Equal(3, reloaded.PageCount);
+        Assert.Contains("Multi-ObjStm Page 3", reloaded.ExtractPageText(2));
+        Assert.Equal(["Section One", "Section Two"], reloaded.ListBookmarkTitles());
+    }
+
+    [Fact]
+    public void PadesLtvDocument_VerifiesFullPadesBLtaChainAndRoundTrips()
+    {
+        var sample = RealWorldPdfFactory.CreatePadesLtvDocument();
+
+        var verify = PdfSignatureVerifier.Verify(sample.Bytes);
+        Assert.Equal(2, verify.TotalSignatures);
+        Assert.Equal(2, verify.ValidSignatures);
+        Assert.True(verify.AllValid);
+        Assert.NotNull(verify.Dss);
+        Assert.True(verify.Dss!.HasDss);
+        Assert.Equal(2, verify.Dss.CertCount);
+        Assert.Equal(1, verify.Dss.OcspCount);
+        Assert.Equal(1, verify.Dss.CrlCount);
+
+        var primary = verify.Signatures.Single(s => !s.IsDocumentTimestamp);
+        Assert.True(primary.IsValid);
+        Assert.True(primary.HasTimestamp);
+        Assert.True(primary.TimestampValid);
+        Assert.True(primary.HasDss);
+        Assert.True(primary.HasVriForSignature);
+        Assert.Equal("PAdES-B-LTA", primary.PadesLevel);
+
+        var docTs = verify.Signatures.Single(s => s.IsDocumentTimestamp);
+        Assert.True(docTs.IsValid);
+        Assert.Equal("ETSI.RFC3161", docTs.SubFilter);
+        Assert.True(docTs.CoversWholeDocument);
+        Assert.Equal("PAdES-B-LTA", docTs.PadesLevel);
+
+        using var doc = PdfDocument.Open(sample.Bytes);
+        Assert.Equal(1, doc.PageCount);
+        Assert.Contains("PAdES-B-LTA Signed Contract Body", doc.ExtractPageText(0));
+
+        byte[] saved = doc.ToArray();
+        using var reloaded = PdfDocument.Open(saved);
+        Assert.Equal(1, reloaded.PageCount);
+        Assert.Contains("PAdES-B-LTA Signed Contract Body", reloaded.ExtractPageText(0));
+    }
+
+    [Fact]
+    public void MessyRedactionDocument_RedactsTjCidQuadPointsAndPieceInfo_PreservingInlineImage()
+    {
+        var sample = RealWorldPdfFactory.CreateMessyRedactionDocument();
+        using var doc = PdfDocument.Open(sample.Bytes);
+        Assert.Equal(1, doc.PageCount);
+
+        string before = doc.ExtractPageText(0);
+        Assert.Contains("Patient: Alice, SSN: 123-45-6789 - Cleared", before);
+        Assert.Contains("CID-ID: 987-65-4321 [KEEP]", before);
+        Assert.Contains("Keep: TOP-SECRET-CODE End", before);
+
+        var report = PdfRedactor.Redact(doc, new RedactionOptions
+        {
+            Patterns = [@"\b\d{3}-\d{2}-\d{4}\b"],
+            ReplacementLabel = "",
+            DrawBlackoutBar = true,
+            ApplyRedactAnnotations = true,
+            ScrubPagePieceInfo = true,
+            ScrubMetadata = true
+        });
+
+        Assert.Equal(3, report.TextRunsRemoved);
+        Assert.Equal(3, report.SubRunsSplit);
+        Assert.Equal(1, report.RedactAnnotationsApplied);
+        Assert.Equal(1, report.PagePieceInfosScrubbed);
+
+        byte[] saved = doc.ToArray();
+        string rawDoc = Encoding.Latin1.GetString(saved);
+        Assert.DoesNotContain("LEAKED-PIECEINFO-STATE", rawDoc);
+
+        using var reloaded = PdfDocument.Open(saved);
+        string rawStream = Encoding.Latin1.GetString(reloaded.GetPageContentBytes(0));
+        Assert.DoesNotContain("123-45-6789", rawStream);
+        Assert.DoesNotContain("45-6789", rawStream);
+        Assert.DoesNotContain("TOP-SECRET-CODE", rawStream);
+        Assert.Contains("BI ", rawStream);
+        Assert.Contains(" EI", rawStream);
+
+        string after = reloaded.ExtractPageText(0);
+        Assert.Contains("Patient: Alice, SSN: ", after);
+        Assert.Contains(" - Cleared", after);
+        Assert.Contains("CID-ID: ", after);
+        Assert.Contains(" [KEEP]", after);
+        Assert.Contains("Keep: ", after);
+        Assert.Contains(" End", after);
+        Assert.DoesNotContain("123-45-6789", after);
+        Assert.DoesNotContain("987-65-4321", after);
+        Assert.DoesNotContain("TOP-SECRET-CODE", after);
+
+        var audit = PdfRedactor.AuditFakeRedactions(reloaded);
+        Assert.False(audit.HasVulnerabilities);
+        Assert.Contains(0, audit.PagesWithImages); // inline image preserved and detected
+    }
+
+    [Fact]
+    public void DamagedObjStmAndBrokenXRef_RecoversValidPageAndRoundTripsCleanly()
+    {
+        var sample = RealWorldPdfFactory.CreateDamagedObjStmAndBrokenXRef();
+        using var doc = PdfDocument.Open(sample.Bytes);
+        Assert.True(doc.WasRepaired);
+        Assert.Equal(1, doc.PageCount);
+        Assert.Contains("Recovered Despite Broken ObjStm", doc.ExtractPageText(0));
+
+        byte[] repaired = doc.ToArray(new PdfSaveOptions { Incremental = false });
+        using var reloaded = PdfDocument.Open(repaired);
+        Assert.False(reloaded.WasRepaired);
+        Assert.Equal(1, reloaded.PageCount);
+        Assert.Contains("Recovered Despite Broken ObjStm", reloaded.ExtractPageText(0));
+    }
+
+    [Fact]
+    public void NestedFormXObjectCtmAndMultiContents_ExtractsAllStreamsAndNestedFormsAndRoundTrips()
+    {
+        var sample = RealWorldPdfFactory.CreateNestedFormXObjectCtmAndMultiContents();
+        using var doc = PdfDocument.Open(sample.Bytes);
+        Assert.False(doc.WasRepaired);
+        Assert.Equal(1, doc.PageCount);
+
+        string text = doc.ExtractPageText(0);
+        Assert.Contains("Multi-Stream Part One", text);
+        Assert.Contains("Rotated 90deg Text", text);
+        Assert.Contains("Outer Form Text", text);
+        Assert.Contains("Deep Nested Inner Form Text", text);
+        Assert.Contains("Multi-Stream Part Three", text);
+
+        var runs = doc.ExtractPageTextRuns(0);
+        Assert.True(runs.Count >= 5);
+        foreach (var run in runs)
+        {
+            Assert.False(double.IsNaN(run.X) || double.IsInfinity(run.X));
+            Assert.False(double.IsNaN(run.Y) || double.IsInfinity(run.Y));
+            Assert.True(run.Width > 0 && run.Height > 0);
+        }
+
+        byte[] saved = doc.ToArray();
+        using var reloaded = PdfDocument.Open(saved);
+        string reloadedText = reloaded.ExtractPageText(0);
+        Assert.Contains("Multi-Stream Part One", reloadedText);
+        Assert.Contains("Outer Form Text", reloadedText);
+        Assert.Contains("Deep Nested Inner Form Text", reloadedText);
+        Assert.Contains("Multi-Stream Part Three", reloadedText);
     }
 }
