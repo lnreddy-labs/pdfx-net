@@ -13,7 +13,7 @@ PdfX is currently in pre-release preview. Security fixes are applied to the late
 
 Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
-Instead, report vulnerabilities privately through [GitHub Security Advisories](https://github.com/NReddy123/pdfx-net/security/advisories/new) on this repository. Include:
+Instead, report vulnerabilities privately through [GitHub Security Advisories](https://github.com/lnreddy-labs/pdfx-net/security/advisories/new) on this repository. Include:
 
 - A description of the vulnerability and its impact (e.g., crash, memory exhaustion, sandbox escape, redaction bypass, signature verification bypass).
 - A minimal proof-of-concept PDF, CLI command, or C# snippet reproducing the issue.

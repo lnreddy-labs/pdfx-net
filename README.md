@@ -1,7 +1,7 @@
 # PdfX — Zero-Reflection .NET / NetWasm PDF Engine, Security Auditor & Agent CLI/MCP
 
-[![Build, Test, Release & Deploy Pages](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/NReddy123/pdfx-net/actions/workflows/ci-publish.yml)
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-PdfX%20Studio%20(NetWasm)-2563EB)](https://nreddy123.github.io/pdfx-net/)
+[![Build, Test, Release & Deploy Pages](https://github.com/lnreddy-labs/pdfx-net/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/lnreddy-labs/pdfx-net/actions/workflows/ci-publish.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-PdfX%20Studio%20(NetWasm)-2563EB)](https://lnreddy-labs.github.io/pdfx-net/)
 
 A zero-reflection, NativeAOT- and NetWasm-compatible, `Span<byte>`-based PDF engine written in C# (.NET 10). From a single codebase, PdfX ships:
 
@@ -9,7 +9,7 @@ A zero-reflection, NativeAOT- and NetWasm-compatible, `Span<byte>`-based PDF eng
 - **npm WebAssembly package** (`@pdfx/wasm`) running inside a zero-upload browser Web Worker
 - **NativeAOT CLI & sandboxed MCP server** (`pdfx`) for scripts, CI pipelines, and AI agents
 
-**[Try PdfX Studio Live on GitHub Pages (100% Zero-Upload NetWasm C# Worker)](https://nreddy123.github.io/pdfx-net/)**
+**[Try PdfX Studio Live on GitHub Pages (100% Zero-Upload NetWasm C# Worker)](https://lnreddy-labs.github.io/pdfx-net/)**
 
 > **Scope Note:** PdfX is a structural PDF toolkit (inspection, manipulation, redaction, signing, PDF/A-2b, and declarative document composition). It is **not** a PDF-to-image pixel rasterizer; for browser or desktop page rendering, pair it with PDF.js, PDFium, or Skia.
 
@@ -29,7 +29,7 @@ npm install @pdfx/wasm
 ```
 
 ### NativeAOT CLI (`pdfx`)
-Download the prebuilt archive for your platform (`pdfx-win-x64.zip`, `pdfx-linux-x64.zip`, or `pdfx-osx-arm64.zip`) along with `SHA256SUMS` from [GitHub Releases](https://github.com/NReddy123/pdfx-net/releases), or build locally:
+Download the prebuilt archive for your platform (`pdfx-win-x64.zip`, `pdfx-linux-x64.zip`, or `pdfx-osx-arm64.zip`) along with `SHA256SUMS` from [GitHub Releases](https://github.com/lnreddy-labs/pdfx-net/releases), or build locally:
 
 ```bash
 dotnet publish src/PdfX.Cli/PdfX.Cli.csproj -c Release -p:PublishAot=true -o artifacts/cli
