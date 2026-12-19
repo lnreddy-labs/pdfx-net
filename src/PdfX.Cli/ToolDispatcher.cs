@@ -32,6 +32,8 @@ public sealed class ToolDispatcher
             """{"type":"object","properties":{"inputs":{"type":"array","items":{"type":"string"}},"output":{"type":"string"}},"required":["inputs","output"]}"""),
         new("pdf_stamp", "Apply watermark, header/footer, or Bates stamp with optional byte-preserving incremental save.", false,
             """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"watermark":{"type":"string"},"batesPrefix":{"type":"string"},"incremental":{"type":"boolean"}},"required":["input","output"]}"""),
+        new("pdf_optimize", "Optimize and compact a PDF using PDF 1.5+ compressed object streams (/ObjStm), cross-reference streams (/Type /XRef), and unreachable object garbage collection.", false,
+            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"useObjectStreams":{"type":"boolean"},"useXRefStream":{"type":"boolean"},"maxObjectsPerObjectStream":{"type":"integer","minimum":1},"garbageCollect":{"type":"boolean"}},"required":["input","output"]}"""),
         new("pdf_fill_forms", "Fill AcroForm fields from key-value pairs and optionally flatten into static page text.", false,
             """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"values":{"type":"object"},"flatten":{"type":"boolean"}},"required":["input","output","values"]}"""),
         new("pdf_render_layout", "Compile a PdfX DocumentSpec JSON file into a multi-page PDF with auto-paginating tables.", false,
@@ -45,9 +47,9 @@ public sealed class ToolDispatcher
         new("pdf_verify_signatures", "Verify all PDF digital signatures including RFC 3161 timestamps, /DocTimeStamp, /DSS LTV store, PAdES level (B-B/B-T/B-LT/B-LTA), cert details, and post-signing modifications.", false,
             """{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"""),
         new("pdf_encrypt", "Encrypt a PDF using Standard AES-256 (ISO 32000-2 R=6), AES-128 (R=4), or RC4-128 (R=3) security handler.", false,
-            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"userPassword":{"type":"string"},"ownerPassword":{"type":"string"},"algorithm":{"type":"string","enum":["aes256","aes128","rc4"]},"encryptMetadata":{"type":"boolean"},"useAes128":{"type":"boolean"}},"required":["input","output","userPassword"]}"""),
+            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"userPassword":{"type":"string"},"ownerPassword":{"type":"string"},"userPasswordEnv":{"type":"string"},"ownerPasswordEnv":{"type":"string"},"algorithm":{"type":"string","enum":["aes256","aes128","rc4"]},"encryptMetadata":{"type":"boolean"},"useAes128":{"type":"boolean"}},"required":["input","output"]}"""),
         new("pdf_unlock", "Decrypt a password-protected PDF (RC4-40/128, AES-128, AES-256) to an unlocked copy.", false,
-            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"password":{"type":"string"}},"required":["input","output"]}""")
+            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"password":{"type":"string"},"passwordEnv":{"type":"string"}},"required":["input","output"]}""")
     ];
 
     public string Execute(string toolName, JsonObject args)
@@ -59,6 +61,7 @@ public sealed class ToolDispatcher
             "pdf_redact" => RunRedact(args),
             "pdf_merge" => RunMerge(args),
             "pdf_stamp" => RunStamp(args),
+            "pdf_optimize" => RunOptimize(args),
             "pdf_fill_forms" => RunFillForms(args),
             "pdf_render_layout" => RunRenderLayout(args),
             "pdf_sign_prep" => RunSignPrep(args),
@@ -154,6 +157,37 @@ public sealed class ToolDispatcher
         var save = doc.SaveDetailed(new PdfSaveOptions { Incremental = incremental });
         WriteAtomic(output, save.Bytes);
         return $"{{\"status\":\"ok\",\"usedIncrementalSave\":{save.UsedIncrementalSave.ToString().ToLowerInvariant()},\"preservedOriginalBytes\":{save.PreservedOriginalBytes},\"appendedBytes\":{save.AppendedBytes}}}";
+    }
+
+    private string RunOptimize(JsonObject args)
+    {
+        string input = _guard.ResolveSafePath(GetStr(args, "input"));
+        string output = _guard.ResolveSafePath(GetStr(args, "output"));
+        bool useObjectStreams = args["useObjectStreams"]?.GetValue<bool>() ?? true;
+        bool useXRefStream = (args["useXRefStream"]?.GetValue<bool>() ?? true) || useObjectStreams;
+        int maxObjectsPerObjectStream = args["maxObjectsPerObjectStream"]?.GetValue<int>() ?? 100;
+        if (maxObjectsPerObjectStream < 1)
+            throw new ArgumentException("Argument 'maxObjectsPerObjectStream' must be >= 1.");
+        bool garbageCollect = args["garbageCollect"]?.GetValue<bool>() ?? true;
+
+        byte[] inputBytes = File.ReadAllBytes(input);
+        using var doc = PdfDocument.Open(inputBytes);
+        byte[] outputBytes = doc.ToArray(new PdfSaveOptions
+        {
+            Version = string.IsNullOrWhiteSpace(doc.Version) ? "1.7" : doc.Version,
+            UseObjectStreams = useObjectStreams,
+            UseXRefStream = useXRefStream,
+            MaxObjectsPerObjectStream = maxObjectsPerObjectStream,
+            GarbageCollectUnusedObjects = garbageCollect
+        });
+        WriteAtomic(output, outputBytes);
+
+        long inLen = inputBytes.Length;
+        long outLen = outputBytes.Length;
+        long saved = inLen - outLen;
+        double savingsPct = inLen > 0 ? Math.Round((double)saved / inLen * 100.0, 2) : 0.0;
+        return FormattableString.Invariant(
+            $"{{\"status\":\"ok\",\"inputBytes\":{inLen},\"outputBytes\":{outLen},\"savedBytes\":{saved},\"savingsPercent\":{savingsPct:0.##},\"useObjectStreams\":{useObjectStreams.ToString().ToLowerInvariant()},\"useXRefStream\":{useXRefStream.ToString().ToLowerInvariant()},\"pageCount\":{doc.PageCount}}}");
     }
 
     private string RunFillForms(JsonObject args)
@@ -285,8 +319,9 @@ public sealed class ToolDispatcher
     {
         string input = _guard.ResolveSafePath(GetStr(args, "input"));
         string output = _guard.ResolveSafePath(GetStr(args, "output"));
-        string userPwd = GetStr(args, "userPassword");
-        string ownerPwd = args["ownerPassword"]?.GetValue<string>() ?? userPwd;
+        string userPwd = ResolveSecret(args, "userPassword", "userPasswordEnv")
+            ?? throw new ArgumentException("Missing required argument 'userPassword' or 'userPasswordEnv'.");
+        string ownerPwd = ResolveSecret(args, "ownerPassword", "ownerPasswordEnv") ?? userPwd;
         bool encryptMetadata = args["encryptMetadata"]?.GetValue<bool>() ?? true;
 
         PdfEncryptionAlgorithm algo;
@@ -330,13 +365,24 @@ public sealed class ToolDispatcher
     {
         string input = _guard.ResolveSafePath(GetStr(args, "input"));
         string output = _guard.ResolveSafePath(GetStr(args, "output"));
-        string pwd = args["password"]?.GetValue<string>() ?? "";
+        string pwd = ResolveSecret(args, "password", "passwordEnv") ?? "";
 
         using var doc = PdfDocument.Open(File.ReadAllBytes(input));
         bool ok = PdfSecurityHandler.TryUnlock(doc, pwd);
         if (!ok) throw new UnauthorizedAccessException("Incorrect PDF password or unsupported encryption.");
         WriteAtomic(output, doc.ToArray());
         return "{\"status\":\"ok\",\"unlocked\":true}";
+    }
+
+    private static string? ResolveSecret(JsonObject obj, string directKey, string envKey)
+    {
+        string? envVar = obj[envKey]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(envVar))
+        {
+            return Environment.GetEnvironmentVariable(envVar)
+                ?? throw new ArgumentException($"Environment variable '{envVar}' (specified via '{envKey}') is not set.");
+        }
+        return obj[directKey]?.GetValue<string>();
     }
 
     private static void WriteAtomic(string destinationPath, byte[] bytes)
