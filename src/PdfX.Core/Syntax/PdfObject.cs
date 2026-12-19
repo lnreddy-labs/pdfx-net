@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using PdfX.Core.Filters;
 using PdfX.Core.IO;
@@ -190,13 +191,59 @@ public sealed class PdfDictionary : PdfObject
 
 public sealed class PdfStream : PdfObject
 {
+    private ReadOnlyMemory<byte> _rawMemory;
+    private byte[]? _rawBytesCache;
+
     public PdfDictionary Dictionary { get; }
-    public byte[] RawBytes { get; set; }
+
+    public ReadOnlyMemory<byte> RawMemory
+    {
+        get => _rawMemory;
+        set
+        {
+            _rawMemory = value;
+            _rawBytesCache = null;
+        }
+    }
+
+    public byte[] RawBytes
+    {
+        get
+        {
+            if (_rawBytesCache is not null)
+                return _rawBytesCache;
+
+            if (MemoryMarshal.TryGetArray(_rawMemory, out ArraySegment<byte> segment) &&
+                segment.Array is not null &&
+                segment.Offset == 0 &&
+                segment.Count == segment.Array.Length)
+            {
+                _rawBytesCache = segment.Array;
+                return segment.Array;
+            }
+
+            _rawBytesCache = _rawMemory.ToArray();
+            return _rawBytesCache;
+        }
+        set
+        {
+            _rawMemory = value;
+            _rawBytesCache = value;
+        }
+    }
 
     public PdfStream(PdfDictionary dictionary, byte[] rawBytes)
     {
         Dictionary = dictionary;
-        RawBytes = rawBytes;
+        _rawMemory = rawBytes;
+        _rawBytesCache = rawBytes;
+    }
+
+    public PdfStream(PdfDictionary dictionary, ReadOnlyMemory<byte> rawMemory)
+    {
+        Dictionary = dictionary;
+        _rawMemory = rawMemory;
+        _rawBytesCache = null;
     }
 
     public byte[] GetDecodedBytes() => GetDecodedResult(null).Bytes;
@@ -204,7 +251,7 @@ public sealed class PdfStream : PdfObject
     public byte[] GetDecodedBytes(PdfParserOptions? options) => GetDecodedResult(options).Bytes;
 
     public PdfFilterDecodeResult GetDecodedResult(PdfParserOptions? options = null) =>
-        PdfFilterPipeline.Decode(Dictionary, RawBytes, options);
+        PdfFilterPipeline.Decode(Dictionary, _rawMemory, options);
 
     public void SetUncompressedBytes(byte[] plainBytes, bool compress = true)
     {
@@ -223,8 +270,8 @@ public sealed class PdfStream : PdfObject
             Dictionary.Remove("Filter");
             Dictionary.Remove("DecodeParms");
         }
-        Dictionary.SetInt("Length", RawBytes.Length);
+        Dictionary.SetInt("Length", _rawMemory.Length);
     }
 
-    public override PdfObject DeepClone() => new PdfStream((PdfDictionary)Dictionary.DeepClone(), RawBytes.ToArray());
+    public override PdfObject DeepClone() => new PdfStream((PdfDictionary)Dictionary.DeepClone(), _rawMemory);
 }

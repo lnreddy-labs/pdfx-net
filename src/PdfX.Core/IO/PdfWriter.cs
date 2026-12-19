@@ -231,7 +231,16 @@ public sealed class PdfWriter
         long previousStartXRef,
         IReadOnlyDictionary<int, PdfObject> objects,
         IReadOnlySet<int> dirtyObjectIds,
-        PdfDictionary trailer)
+        PdfDictionary trailer) =>
+        WriteIncrementalUpdate(originalBytes, previousStartXRef, objects, dirtyObjectIds, trailer, minMaxObjectId: 0);
+
+    internal void WriteIncrementalUpdate(
+        ReadOnlySpan<byte> originalBytes,
+        long previousStartXRef,
+        IReadOnlyDictionary<int, PdfObject> objects,
+        IReadOnlySet<int> dirtyObjectIds,
+        PdfDictionary trailer,
+        int minMaxObjectId)
     {
         // 1. Copy original bytes byte-for-byte intact
         WriteBytes(originalBytes);
@@ -274,8 +283,10 @@ public sealed class PdfWriter
         }
 
         int maxObjId = Math.Max(
-            objects.Count > 0 ? objects.Keys.Max() : 0,
-            (int)(trailer.GetInt("Size") ?? 1) - 1);
+            Math.Max(
+                objects.Count > 0 ? objects.Keys.Max() : 0,
+                (int)(trailer.GetInt("Size") ?? 1) - 1),
+            minMaxObjectId);
 
         var incTrailer = (PdfDictionary)trailer.DeepClone();
         RemoveXRefStreamKeys(incTrailer);
@@ -334,10 +345,11 @@ public sealed class PdfWriter
                 WriteAscii(">>");
                 break;
             case PdfStream stm:
-                stm.Dictionary.SetInt("Length", stm.RawBytes.Length);
+                var rawSpan = stm.RawMemory.Span;
+                stm.Dictionary.SetInt("Length", rawSpan.Length);
                 WriteObject(stm.Dictionary);
                 WriteAscii("\nstream\n");
-                WriteBytes(stm.RawBytes);
+                WriteBytes(rawSpan);
                 WriteAscii("\nendstream");
                 break;
         }

@@ -291,7 +291,7 @@ public static class PdfPageOperations
             if (assignedPrimaryPages.Add(srcPageRef.ObjectNumber))
             {
                 targetPageRef = pageMap[srcPageRef.ObjectNumber];
-                target.Objects[targetPageRef.ObjectNumber] = clonedPage;
+                target.SetObjectInternal(targetPageRef.ObjectNumber, clonedPage);
             }
             else
             {
@@ -301,6 +301,7 @@ public static class PdfPageOperations
             targetKids.Add(targetPageRef);
         }
 
+        target.InvalidatePageCache();
         targetPagesDict.SetInt("Count", target.PageCount);
         target.MarkDirty(targetPagesRef);
         return (pageMap, idMap);
@@ -441,7 +442,7 @@ public static class PdfPageOperations
         {
             if (item is PdfIndirectRef ir && idMap.TryGetValue(ir.ObjectNumber, out int mappedId))
             {
-                if (target.Objects.TryGetValue(mappedId, out var mappedObj) && mappedObj is PdfDictionary fieldDict)
+                if (target.TryGetObject(mappedId, out var mappedObj) && mappedObj is PdfDictionary fieldDict)
                 {
                     string? name = fieldDict.GetString("T");
                     if (!string.IsNullOrEmpty(name) && !usedNames.Add(name))
@@ -563,8 +564,8 @@ public static class PdfPageOperations
                 var placeholderRef = target.AddObject(PdfNull.Instance);
                 idMap[ir.ObjectNumber] = placeholderRef.ObjectNumber;
 
-                if (source.Objects.TryGetValue(ir.ObjectNumber, out var srcTarget))
-                    target.Objects[placeholderRef.ObjectNumber] = CloneGraph(srcTarget, source, target, idMap);
+                if (source.TryGetObject(ir.ObjectNumber, out var srcTarget))
+                    target.SetObjectInternal(placeholderRef.ObjectNumber, CloneGraph(srcTarget, source, target, idMap));
                 return placeholderRef;
 
             case PdfArray arr:
@@ -584,7 +585,7 @@ public static class PdfPageOperations
 
             case PdfStream stm:
                 var clonedStmDict = (PdfDictionary)CloneGraph(stm.Dictionary, source, target, idMap);
-                return new PdfStream(clonedStmDict, stm.RawBytes.ToArray());
+                return new PdfStream(clonedStmDict, stm.RawMemory);
 
             default:
                 return obj.DeepClone();

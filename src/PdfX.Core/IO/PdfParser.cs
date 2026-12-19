@@ -87,6 +87,14 @@ public sealed class PdfParser
     private bool _hasDamagedGenerations;
     private bool _wasRepaired;
 
+    internal IReadOnlyDictionary<int, XRefEntry> XRefEntries => _xref;
+    internal bool IsRepaired => _wasRepaired;
+    internal bool HasDamagedXRefGenerations => _hasDamagedGenerations;
+    internal IReadOnlyList<string> RepairWarnings => _repairWarnings;
+    internal bool IsFullyRecovered { get; private set; }
+
+    internal void ClearDamagedXRefGenerations() => _hasDamagedGenerations = false;
+
     public PdfParser(ReadOnlyMemory<byte> buffer, PdfParserOptions? options = null)
     {
         _options = options ?? PdfParserOptions.Default;
@@ -107,6 +115,105 @@ public sealed class PdfParser
                 _repairWarnings.Add("Missing %PDF header; attempting recovery scan.");
             }
         }
+    }
+
+    public PdfParseResult ParseStructureOnly() => ParseStructureOnlyCore(populateResultXRef: true);
+
+    internal PdfParseResult ParseStructureForDocument() => ParseStructureOnlyCore(populateResultXRef: false);
+
+    private PdfParseResult ParseStructureOnlyCore(bool populateResultXRef)
+    {
+        var span = _buffer.Span;
+        long startXref = FindStartXRef(span);
+        var result = new PdfParseResult
+        {
+            Version = ReadVersion(span),
+            StartXRefOffset = startXref
+        };
+
+        bool needsRecovery = false;
+
+        if (startXref >= 0 && startXref < span.Length)
+        {
+            try
+            {
+                result.Trailer = ParseXRefChain(startXref);
+                if (_xref.Count == 0)
+                {
+                    needsRecovery = true;
+                    _repairWarnings.Add("XRef table/stream yielded no entries; rebuilding XRef by scanning file.");
+                }
+            }
+            catch (PdfLimitException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                needsRecovery = true;
+                _repairWarnings.Add($"XRef parsing failed ({ex.Message}); rebuilding XRef by scanning file.");
+            }
+        }
+        else
+        {
+            needsRecovery = true;
+            _repairWarnings.Add(startXref < 0
+                ? "Missing startxref offset; rebuilding XRef by scanning file."
+                : $"Out-of-bounds startxref offset {startXref}; rebuilding XRef by scanning file.");
+        }
+
+        if (!needsRecovery)
+        {
+            try
+            {
+                if (!ValidateRootLazy(result.Trailer))
+                {
+                    needsRecovery = true;
+                    _repairWarnings.Add("Trailer /Root is missing or unresolvable; rebuilding XRef by scanning file.");
+                }
+            }
+            catch (PdfLimitException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                needsRecovery = true;
+                _repairWarnings.Add($"Failed to resolve trailer /Root ({ex.Message}); rebuilding XRef by scanning file.");
+            }
+        }
+
+        if (needsRecovery)
+        {
+            result.Objects.Clear();
+            result.XRef.Clear();
+            RecoverDocument(result);
+            IsFullyRecovered = true;
+        }
+
+        if (populateResultXRef)
+        {
+            foreach (var kv in _xref)
+                result.XRef[kv.Key] = kv.Value;
+        }
+
+        result.HasDamagedXRefGenerations = _hasDamagedGenerations;
+        result.WasRepaired = _wasRepaired;
+        result.RepairWarnings.AddRange(_repairWarnings);
+        return result;
+    }
+
+    internal PdfObject? TryResolveObject(int objNum) => ResolveObject(objNum);
+
+    private bool ValidateRootLazy(PdfDictionary trailer)
+    {
+        var root = trailer["Root"];
+        if (root is PdfIndirectRef ir)
+        {
+            var target = ResolveObject(ir.ObjectNumber);
+            return target is PdfDictionary;
+        }
+        return root is PdfDictionary;
     }
 
     public PdfParseResult ParseAll()
@@ -294,6 +401,7 @@ public sealed class PdfParser
             return;
 
         byte[] decoded = stm.GetDecodedBytes(_options);
+        ReadOnlyMemory<byte> decodedMemory = decoded;
         var span = decoded.AsSpan();
         int n = (int)Math.Min(nLong, span.Length);
         int first = (int)firstLong;
@@ -314,7 +422,7 @@ public sealed class PdfParser
             long posLong = (long)first + pairs[i].Offset;
             if (posLong < 0 || posLong >= span.Length) continue;
             var bodyLexer = new PdfLexer(span, (int)posLong);
-            var obj = ReadValueFromSpan(span, ref bodyLexer, depth: 0);
+            var obj = ReadValueFromMemory(decodedMemory, span, ref bodyLexer, depth: 0);
             if (obj is not null) map[pairs[i].ObjNum] = obj;
         }
     }
@@ -480,9 +588,9 @@ public sealed class PdfParser
         return v;
     }
 
-    private PdfObject? ReadValue(ref PdfLexer lexer) => ReadValueFromSpan(_buffer.Span, ref lexer, depth: 0);
+    private PdfObject? ReadValue(ref PdfLexer lexer) => ReadValueFromMemory(_buffer, _buffer.Span, ref lexer, depth: 0);
 
-    private PdfObject? ReadValueFromSpan(ReadOnlySpan<byte> span, ref PdfLexer lexer, int depth)
+    private PdfObject? ReadValueFromMemory(ReadOnlyMemory<byte> backingMemory, ReadOnlySpan<byte> span, ref PdfLexer lexer, int depth)
     {
         var tok = lexer.NextToken();
         switch (tok.Kind)
@@ -534,7 +642,7 @@ public sealed class PdfParser
                         lexer.NextToken();
                         break;
                     }
-                    var item = ReadValueFromSpan(span, ref lexer, nextDepth);
+                    var item = ReadValueFromMemory(backingMemory, span, ref lexer, nextDepth);
                     if (item is null) break;
                     arr.Add(item);
                 }
@@ -561,7 +669,7 @@ public sealed class PdfParser
                     var keyTok = lexer.NextToken();
                     if (keyTok.Kind != PdfTokenKind.Name) break;
                     string key = PdfLexer.DecodeName(keyTok.Slice(span));
-                    var val = ReadValueFromSpan(span, ref lexer, nextDepth);
+                    var val = ReadValueFromMemory(backingMemory, span, ref lexer, nextDepth);
                     if (val is not null) dict[key] = val;
                 }
 
@@ -578,7 +686,7 @@ public sealed class PdfParser
                         _repairWarnings.Add($"Stream /Length ({declaredLen}) did not match endstream; recovered stream length ({streamEnd - streamStart}) by scanning.");
                     }
 
-                    byte[] raw = span.Slice(streamStart, Math.Max(0, streamEnd - streamStart)).ToArray();
+                    ReadOnlyMemory<byte> raw = backingMemory.Slice(streamStart, Math.Max(0, streamEnd - streamStart));
                     lexer.Position = afterEndStream;
                     return new PdfStream(dict, raw);
                 }

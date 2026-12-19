@@ -40,20 +40,59 @@ public sealed class PdfSaveResult
 public sealed class PdfDocument : IDisposable
 {
     private int _nextObjectId = 1;
-    private byte[]? _originalBytes;
+    private ReadOnlyMemory<byte> _originalMemory;
     private long _originalStartXRef = -1;
+    private readonly Dictionary<int, PdfObject> _objects = [];
     private readonly HashSet<int> _dirtyObjectIds = [];
     private readonly List<string> _repairWarnings = [];
+    private PdfParser? _lazyParser;
+    private HashSet<int>? _excludedObjectIds;
+    private bool _allObjectsLoaded = true;
+    private bool _hasDamagedXRefGenerations;
+    private bool _wasRepaired;
+    private int _syncedWarningCount;
+    private List<PdfIndirectRef>? _cachedPageRefs;
     private PdfParserOptions _parserOptions = PdfParserOptions.Default;
 
     public string Version { get; set; } = "1.7";
-    public Dictionary<int, PdfObject> Objects { get; } = [];
+
+    public Dictionary<int, PdfObject> Objects
+    {
+        get
+        {
+            EnsureAllObjectsLoaded();
+            return _objects;
+        }
+    }
+
+    public int LoadedObjectCount => _objects.Count;
+    public bool IsObjectLoaded(int objectId) => _objects.ContainsKey(objectId);
     public PdfDictionary Trailer { get; private set; } = new();
-    public bool HasDamagedXRefGenerations { get; set; }
-    public bool WasRepaired { get; private set; }
-    public IReadOnlyList<string> RepairWarnings => _repairWarnings;
+
+    public bool HasDamagedXRefGenerations
+    {
+        get => _hasDamagedXRefGenerations || (_lazyParser?.HasDamagedXRefGenerations ?? false);
+        set
+        {
+            _hasDamagedXRefGenerations = value;
+            if (!value)
+                _lazyParser?.ClearDamagedXRefGenerations();
+        }
+    }
+
+    public bool WasRepaired => _wasRepaired || (_lazyParser?.IsRepaired ?? false);
+
+    public IReadOnlyList<string> RepairWarnings
+    {
+        get
+        {
+            SyncParserDiagnostics();
+            return _repairWarnings;
+        }
+    }
+
     public PdfParserOptions ParserOptions => _parserOptions;
-    public bool CanIncrementalSave => _originalBytes is { Length: > 0 } && _originalStartXRef >= 0 && !HasDamagedXRefGenerations && !WasRepaired;
+    public bool CanIncrementalSave => !_originalMemory.IsEmpty && _originalStartXRef >= 0 && !HasDamagedXRefGenerations && !WasRepaired;
     public IReadOnlySet<int> DirtyObjectIds => _dirtyObjectIds;
 
     private PdfDocument() { }
@@ -87,51 +126,203 @@ public sealed class PdfDocument : IDisposable
     {
         var effectiveOptions = options ?? PdfParserOptions.Default;
         var parser = new PdfParser(pdfBytes, effectiveOptions);
-        var parsed = parser.ParseAll();
+        var parsed = parser.ParseStructureForDocument();
         var doc = new PdfDocument
         {
             Version = parsed.Version,
             Trailer = parsed.Trailer,
-            _originalBytes = pdfBytes.ToArray(),
+            _originalMemory = pdfBytes,
             _originalStartXRef = parsed.StartXRefOffset,
-            HasDamagedXRefGenerations = parsed.HasDamagedXRefGenerations,
-            WasRepaired = parsed.WasRepaired,
+            _hasDamagedXRefGenerations = parsed.HasDamagedXRefGenerations,
+            _wasRepaired = parsed.WasRepaired,
             _parserOptions = effectiveOptions
         };
         doc._repairWarnings.AddRange(parsed.RepairWarnings);
+        doc._syncedWarningCount = parser.RepairWarnings.Count;
 
         int maxId = 0;
-        foreach (var kv in parsed.Objects)
+        if (parser.IsFullyRecovered)
         {
-            if (kv.Key > maxId) maxId = kv.Key;
-            if (kv.Value is PdfStream stm)
+            foreach (var kv in parsed.Objects)
             {
-                string? stmType = stm.Dictionary.GetName("Type");
-                if (stmType is "XRef" or "ObjStm")
+                if (kv.Key > maxId) maxId = kv.Key;
+                if (IsContainerStream(kv.Value))
                     continue;
+                doc._objects[kv.Key] = kv.Value;
             }
-            doc.Objects[kv.Key] = kv.Value;
+            foreach (int xrefId in parser.XRefEntries.Keys)
+            {
+                if (xrefId > maxId) maxId = xrefId;
+            }
+            doc._allObjectsLoaded = true;
+            doc._lazyParser = null;
         }
-        foreach (int xrefId in parsed.XRef.Keys)
+        else
         {
-            if (xrefId > maxId) maxId = xrefId;
+            foreach (int xrefId in parser.XRefEntries.Keys)
+            {
+                if (xrefId > maxId) maxId = xrefId;
+            }
+            doc._allObjectsLoaded = false;
+            doc._lazyParser = parser;
         }
+
         doc._nextObjectId = maxId + 1;
         return doc;
     }
 
+    internal bool TryGetObject(int objectId, out PdfObject obj)
+    {
+        if (_objects.TryGetValue(objectId, out obj!))
+            return true;
+
+        if (_allObjectsLoaded || _lazyParser is null)
+        {
+            obj = null!;
+            return false;
+        }
+
+        if (_excludedObjectIds is not null && _excludedObjectIds.Contains(objectId))
+        {
+            obj = null!;
+            return false;
+        }
+
+        if (!_lazyParser.XRefEntries.TryGetValue(objectId, out var entry) || entry.Type == 0)
+        {
+            obj = null!;
+            return false;
+        }
+
+        var resolved = _lazyParser.TryResolveObject(objectId);
+        if (resolved is null)
+        {
+            obj = null!;
+            return false;
+        }
+
+        if (IsContainerStream(resolved))
+        {
+            _excludedObjectIds ??= [];
+            _excludedObjectIds.Add(objectId);
+            obj = null!;
+            return false;
+        }
+
+        _objects[objectId] = resolved;
+        obj = resolved;
+        return true;
+    }
+
+    internal void SetObjectInternal(int objectId, PdfObject obj)
+    {
+        _objects[objectId] = obj;
+    }
+
+    internal void EnsureAllObjectsLoaded()
+    {
+        if (_allObjectsLoaded || _lazyParser is null)
+            return;
+
+        var parser = _lazyParser;
+        foreach (var kv in parser.XRefEntries)
+        {
+            if (kv.Value.Type == 0) continue;
+            int id = kv.Key;
+            if (_objects.ContainsKey(id)) continue;
+            if (_excludedObjectIds is not null && _excludedObjectIds.Contains(id)) continue;
+
+            var resolved = parser.TryResolveObject(id);
+            if (resolved is null) continue;
+            if (IsContainerStream(resolved))
+            {
+                _excludedObjectIds ??= [];
+                _excludedObjectIds.Add(id);
+                continue;
+            }
+            _objects[id] = resolved;
+        }
+
+        SyncParserDiagnostics();
+        _allObjectsLoaded = true;
+    }
+
+    private void EnsureReachableObjectsLoaded()
+    {
+        if (_allObjectsLoaded || _lazyParser is null)
+            return;
+
+        var visited = new HashSet<int>();
+        var queue = new Queue<PdfObject>();
+        queue.Enqueue(Trailer);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            switch (cur)
+            {
+                case PdfIndirectRef ir:
+                    if (visited.Add(ir.ObjectNumber) && TryGetObject(ir.ObjectNumber, out var target))
+                        queue.Enqueue(target);
+                    break;
+                case PdfArray arr:
+                    foreach (var item in arr.Items)
+                        queue.Enqueue(item);
+                    break;
+                case PdfDictionary d:
+                    foreach (var kv in d.Entries)
+                        queue.Enqueue(kv.Value);
+                    break;
+                case PdfStream stm:
+                    queue.Enqueue(stm.Dictionary);
+                    break;
+            }
+        }
+
+        SyncParserDiagnostics();
+    }
+
+    private void SyncParserDiagnostics()
+    {
+        if (_lazyParser is null) return;
+        if (_lazyParser.IsRepaired) _wasRepaired = true;
+        if (_lazyParser.HasDamagedXRefGenerations) _hasDamagedXRefGenerations = true;
+        var parserWarnings = _lazyParser.RepairWarnings;
+        if (parserWarnings.Count > _syncedWarningCount)
+        {
+            for (int i = _syncedWarningCount; i < parserWarnings.Count; i++)
+                _repairWarnings.Add(parserWarnings[i]);
+            _syncedWarningCount = parserWarnings.Count;
+        }
+    }
+
+    private static bool IsContainerStream(PdfObject obj) =>
+        obj is PdfStream stm && stm.Dictionary.GetName("Type") is "XRef" or "ObjStm";
+
     public PdfIndirectRef AddObject(PdfObject obj)
     {
         int id = _nextObjectId++;
-        Objects[id] = obj;
+        _objects[id] = obj;
         _dirtyObjectIds.Add(id);
         return new PdfIndirectRef(id, 0);
     }
 
     public void MarkDirty(int objectId)
     {
-        if (Objects.ContainsKey(objectId))
+        if (TryGetObject(objectId, out var obj))
+        {
             _dirtyObjectIds.Add(objectId);
+            if (obj is PdfDictionary dict)
+            {
+                string? type = dict.GetName("Type");
+                if (type is "Pages" or "Catalog")
+                    InvalidatePageCache();
+            }
+            else if (obj is PdfArray)
+            {
+                InvalidatePageCache();
+            }
+        }
     }
 
     public void MarkDirty(PdfIndirectRef? objRef)
@@ -170,7 +361,7 @@ public sealed class PdfDocument : IDisposable
                     $"Cyclic indirect object reference detected at object {ir.ObjectNumber}.");
             }
 
-            if (!Objects.TryGetValue(ir.ObjectNumber, out current))
+            if (!TryGetObject(ir.ObjectNumber, out current))
                 return null;
         }
         return current;
@@ -180,12 +371,26 @@ public sealed class PdfDocument : IDisposable
     public PdfDictionary? Catalog => Resolve(Trailer["Root"]) as PdfDictionary;
     public PdfIndirectRef? PagesRootRef => Catalog?.GetRef("Pages");
 
-    public List<PdfIndirectRef> GetPageRefs()
+    public void InvalidatePageCache() => _cachedPageRefs = null;
+
+    private List<PdfIndirectRef> GetPageRefsInternal()
     {
+        if (_cachedPageRefs is not null)
+            return _cachedPageRefs;
+
         var result = new List<PdfIndirectRef>();
         if (PagesRootRef is not null)
             CollectPages(PagesRootRef, result, new HashSet<int>());
+        _cachedPageRefs = result;
         return result;
+    }
+
+    public List<PdfIndirectRef> GetPageRefs()
+    {
+        var cached = GetPageRefsInternal();
+        var snapshot = new List<PdfIndirectRef>(cached.Count);
+        snapshot.AddRange(cached);
+        return snapshot;
     }
 
     private void CollectPages(PdfIndirectRef nodeRef, List<PdfIndirectRef> acc, HashSet<int> visited)
@@ -205,11 +410,11 @@ public sealed class PdfDocument : IDisposable
         }
     }
 
-    public int PageCount => GetPageRefs().Count;
+    public int PageCount => GetPageRefsInternal().Count;
 
     public List<PdfPageInfo> GetPagesInfo()
     {
-        var refs = GetPageRefs();
+        var refs = GetPageRefsInternal();
         var infos = new List<PdfPageInfo>(refs.Count);
         for (int i = 0; i < refs.Count; i++)
         {
@@ -287,9 +492,96 @@ public sealed class PdfDocument : IDisposable
 
         var pageRef = AddObject(page);
         kids.Add(pageRef);
-        pagesDict.SetInt("Count", GetPageRefs().Count);
+        InvalidatePageCache();
+        pagesDict.SetInt("Count", GetPageRefsInternal().Count);
         MarkDirty(pagesRef);
         return pageRef;
+    }
+
+    public void RemovePage(int pageIndex)
+    {
+        var refs = GetPageRefsInternal();
+        if (pageIndex < 0 || pageIndex >= refs.Count)
+            throw new ArgumentOutOfRangeException(nameof(pageIndex));
+
+        var pagesRootRef = PagesRootRef ?? throw new InvalidOperationException("Document has no /Pages root.");
+        int remaining = pageIndex;
+        if (!RemovePageAtIndex(pagesRootRef, ref remaining, new HashSet<int>()))
+            throw new InvalidOperationException($"Page at index {pageIndex} could not be removed from /Pages tree.");
+
+        InvalidatePageCache();
+    }
+
+    private bool RemovePageAtIndex(PdfIndirectRef nodeRef, ref int remainingIndex, HashSet<int> visited)
+    {
+        if (!visited.Add(nodeRef.ObjectNumber)) return false;
+        if (Resolve(nodeRef) is not PdfDictionary nodeDict) return false;
+        if (Resolve(nodeDict["Kids"]) is not PdfArray kids) return false;
+
+        for (int i = 0; i < kids.Count; i++)
+        {
+            if (kids[i] is not PdfIndirectRef kidRef) continue;
+            if (Resolve(kidRef) is not PdfDictionary kidDict) continue;
+
+            if (kidDict.GetName("Type") == "Page")
+            {
+                if (remainingIndex == 0)
+                {
+                    kids.Items.RemoveAt(i);
+                    long currentCount = nodeDict.GetInt("Count") ?? (kids.Count + 1);
+                    nodeDict.SetInt("Count", Math.Max(0, currentCount - 1));
+                    MarkDirty(nodeRef);
+                    if (nodeDict["Kids"] is PdfIndirectRef kidsRef) MarkDirty(kidsRef);
+                    return true;
+                }
+                remainingIndex--;
+            }
+            else if (RemovePageAtIndex(kidRef, ref remainingIndex, visited))
+            {
+                long currentCount = nodeDict.GetInt("Count") ?? 1;
+                nodeDict.SetInt("Count", Math.Max(0, currentCount - 1));
+                MarkDirty(nodeRef);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void RearrangePages(IReadOnlyList<int> pageOrder)
+    {
+        ArgumentNullException.ThrowIfNull(pageOrder);
+        var currentRefs = GetPageRefsInternal();
+        var pagesRootRef = PagesRootRef ?? throw new InvalidOperationException("Document has no /Pages root.");
+        var pagesRootDict = Resolve(pagesRootRef) as PdfDictionary
+            ?? throw new InvalidOperationException("Document /Pages root could not be resolved.");
+
+        var newKids = new PdfArray();
+        for (int i = 0; i < pageOrder.Count; i++)
+        {
+            int idx = pageOrder[i];
+            if (idx < 0 || idx >= currentRefs.Count)
+                throw new ArgumentOutOfRangeException(nameof(pageOrder), $"Page index {idx} is out of range [0..{currentRefs.Count - 1}].");
+
+            var pageRef = currentRefs[idx];
+            if (Resolve(pageRef) is PdfDictionary pageDict)
+            {
+                if (!pageDict.ContainsKey("MediaBox"))
+                {
+                    var box = ResolveMediaBox(pageDict);
+                    pageDict["MediaBox"] = new PdfArray(
+                        new PdfReal(box[0]), new PdfReal(box[1]),
+                        new PdfReal(box[2]), new PdfReal(box[3]));
+                }
+                pageDict["Parent"] = pagesRootRef;
+                MarkDirty(pageRef);
+            }
+            newKids.Add(pageRef);
+        }
+
+        pagesRootDict["Kids"] = newKids;
+        pagesRootDict.SetInt("Count", newKids.Count);
+        InvalidatePageCache();
+        MarkDirty(pagesRootRef);
     }
 
     public PdfMetadata GetMetadata()
@@ -487,7 +779,7 @@ public sealed class PdfDocument : IDisposable
 
     public byte[] GetPageContentBytes(int pageIndex)
     {
-        var refs = GetPageRefs();
+        var refs = GetPageRefsInternal();
         if (pageIndex < 0 || pageIndex >= refs.Count) return Array.Empty<byte>();
         var pageDict = Resolve(refs[pageIndex]) as PdfDictionary;
         if (pageDict is null) return Array.Empty<byte>();
@@ -544,7 +836,7 @@ public sealed class PdfDocument : IDisposable
 
     public void SetPageContentBytes(int pageIndex, byte[] contentBytes, bool compress = true)
     {
-        var refs = GetPageRefs();
+        var refs = GetPageRefsInternal();
         var pageRef = refs[pageIndex];
         var pageDict = (PdfDictionary)Resolve(pageRef)!;
         var stm = new PdfStream(new PdfDictionary(), Array.Empty<byte>());
@@ -565,7 +857,7 @@ public sealed class PdfDocument : IDisposable
 
     public PdfName EnsureStandardFont(int pageIndex, string baseFont = "Helvetica")
     {
-        var refs = GetPageRefs();
+        var refs = GetPageRefsInternal();
         var pageRef = refs[pageIndex];
         var pageDict = (PdfDictionary)Resolve(pageRef)!;
         var resources = Resolve(pageDict["Resources"]) as PdfDictionary;
@@ -608,31 +900,36 @@ public sealed class PdfDocument : IDisposable
         var writer = new PdfWriter(destination);
 
         bool canInc = options.Incremental
-                      && _originalBytes is { Length: > 0 }
+                      && !_originalMemory.IsEmpty
                       && _originalStartXRef >= 0
                       && !WasRepaired
                       && (!HasDamagedXRefGenerations || !options.AutoFallbackOnDamagedXRef);
 
         if (canInc)
         {
-            writer.WriteIncrementalUpdate(_originalBytes!, _originalStartXRef, Objects, _dirtyObjectIds, Trailer);
+            writer.WriteIncrementalUpdate(_originalMemory.Span, _originalStartXRef, _objects, _dirtyObjectIds, Trailer, _nextObjectId - 1);
             return;
         }
 
-        writer.WriteDocument(Objects, Trailer, options);
+        if (options.GarbageCollectUnusedObjects)
+            EnsureReachableObjectsLoaded();
+        else
+            EnsureAllObjectsLoaded();
+
+        writer.WriteDocument(_objects, Trailer, options);
     }
 
     public PdfSaveResult SaveDetailed(PdfSaveOptions? options = null)
     {
         options ??= new PdfSaveOptions();
         bool willUseInc = options.Incremental
-                          && _originalBytes is { Length: > 0 }
+                          && !_originalMemory.IsEmpty
                           && _originalStartXRef >= 0
                           && !WasRepaired
                           && (!HasDamagedXRefGenerations || !options.AutoFallbackOnDamagedXRef);
 
         var bytes = ToArray(options);
-        int origLen = willUseInc && _originalBytes is not null ? _originalBytes.Length : 0;
+        int origLen = willUseInc ? _originalMemory.Length : 0;
         return new PdfSaveResult
         {
             Bytes = bytes,
@@ -644,7 +941,10 @@ public sealed class PdfDocument : IDisposable
 
     public byte[] ToArray(PdfSaveOptions? options = null)
     {
-        var buffer = new ArrayBufferWriter<byte>(8192);
+        int initialCapacity = !_originalMemory.IsEmpty && options?.Incremental == true
+            ? _originalMemory.Length + 4096
+            : 8192;
+        var buffer = new ArrayBufferWriter<byte>(initialCapacity);
         Save(buffer, options);
         return buffer.WrittenSpan.ToArray();
     }
@@ -655,5 +955,12 @@ public sealed class PdfDocument : IDisposable
         else dict.SetString(key, value);
     }
 
-    public void Dispose() => Objects.Clear();
+    public void Dispose()
+    {
+        _objects.Clear();
+        _cachedPageRefs = null;
+        _excludedObjectIds?.Clear();
+        _lazyParser = null;
+        _originalMemory = ReadOnlyMemory<byte>.Empty;
+    }
 }
