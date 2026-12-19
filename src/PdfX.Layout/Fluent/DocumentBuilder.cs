@@ -52,6 +52,18 @@ public sealed class DocumentBuilder
         return this;
     }
 
+    public DocumentBuilder Language(string language)
+    {
+        _spec.Language = language;
+        return this;
+    }
+
+    public DocumentBuilder EnablePdfUaTagging(bool enable = true)
+    {
+        _spec.EnablePdfUaTagging = enable;
+        return this;
+    }
+
     public DocumentBuilder Heading(string text, double size = 18)
     {
         _spec.Blocks.Add(new LayoutBlock { Type = "heading", Text = text, FontSize = size, Bold = true, SpaceAfter = 10 });
@@ -107,6 +119,66 @@ public sealed class DocumentBuilder
             Rows = rows.Select(r => r.ToList()).ToList(),
             RepeatHeaderOnPageBreak = repeatHeader,
             SpaceAfter = 12
+        });
+        return this;
+    }
+
+    public DocumentBuilder Image(byte[] imageBytes, string format, double width, double height, string altText = "")
+    {
+        ArgumentNullException.ThrowIfNull(imageBytes);
+        _spec.Blocks.Add(new LayoutBlock
+        {
+            Type = "image",
+            ImageBase64 = Convert.ToBase64String(imageBytes),
+            ImageFormat = format,
+            ImageWidth = width,
+            ImageHeight = height,
+            AltText = altText,
+            SpaceAfter = 10
+        });
+        return this;
+    }
+
+    public DocumentBuilder Vector(double height, Action<List<VectorPrimitive>> configure) =>
+        Vector(height, configure, null);
+
+    public DocumentBuilder Vector(double height, Action<List<VectorPrimitive>> configure, string? altText)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        var items = new List<VectorPrimitive>();
+        configure(items);
+        _spec.Blocks.Add(new LayoutBlock
+        {
+            Type = "vector",
+            Height = height,
+            VectorItems = items,
+            AltText = altText,
+            SpaceAfter = 10
+        });
+        return this;
+    }
+
+    public DocumentBuilder Columns(params Action<DocumentBuilder>[] columns) =>
+        Columns(16, columns);
+
+    public DocumentBuilder Columns(double gap, params Action<DocumentBuilder>[] columns)
+    {
+        ArgumentNullException.ThrowIfNull(columns);
+        var slots = new List<ColumnSlot>(columns.Length);
+        foreach (var colAction in columns)
+        {
+            var colBuilder = new DocumentBuilder();
+            colAction?.Invoke(colBuilder);
+            slots.Add(new ColumnSlot { Blocks = colBuilder._spec.Blocks });
+        }
+
+        _spec.Blocks.Add(new LayoutBlock
+        {
+            Type = "columns",
+            ColumnsCount = Math.Clamp(columns.Length, 1, 3),
+            ColumnGap = gap,
+            ColumnCells = slots,
+            SpaceAfter = 10
         });
         return this;
     }
