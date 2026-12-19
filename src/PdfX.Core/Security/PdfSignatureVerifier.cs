@@ -47,6 +47,13 @@ public sealed class PdfSignatureVerificationEntry
     public string Status { get; set; } = "";
     public List<string> Diagnostics { get; set; } = [];
     public SignerCertificateInfo? SignerCertificate { get; set; }
+    public bool IsDocumentTimestamp { get; set; }
+    public bool HasTimestamp { get; set; }
+    public bool TimestampValid { get; set; }
+    public DateTimeOffset? TimestampUtc { get; set; }
+    public bool HasDss { get; set; }
+    public bool HasVriForSignature { get; set; }
+    public string PadesLevel { get; set; } = "None";
 }
 
 public sealed class PdfSignatureVerificationReport
@@ -55,6 +62,7 @@ public sealed class PdfSignatureVerificationReport
     public int ValidSignatures { get; set; }
     public bool AllValid { get; set; }
     public bool CmsVerificationSupported { get; set; }
+    public PdfDssInfo? Dss { get; set; }
     public List<PdfSignatureVerificationEntry> Signatures { get; set; } = [];
 }
 
@@ -81,11 +89,19 @@ public static class PdfSignatureVerifier
         byte[] buffer = pdfBytes.ToArray();
         using var doc = PdfDocument.Open(buffer);
 
+        PdfDssInfo dssInfo = PdfLtvStore.InspectDss(doc);
         var candidates = EnumerateSignatureCandidates(doc);
         var entries = new List<PdfSignatureVerificationEntry>(candidates.Count);
+        var hasCadesAttr = new List<bool>(candidates.Count);
 
         foreach (var candidate in candidates)
-            entries.Add(VerifyCandidate(buffer, doc, candidate));
+        {
+            var (entry, isCades) = VerifyCandidate(buffer, doc, candidate, dssInfo);
+            entries.Add(entry);
+            hasCadesAttr.Add(isCades);
+        }
+
+        ClassifyPadesLevels(entries, hasCadesAttr, dssInfo);
 
         int validCount = entries.Count(e => e.IsValid);
         return new PdfSignatureVerificationReport
@@ -98,6 +114,7 @@ public static class PdfSignatureVerifier
 #else
             CmsVerificationSupported = false,
 #endif
+            Dss = dssInfo,
             Signatures = entries
         };
     }
@@ -172,11 +189,16 @@ public static class PdfSignatureVerifier
             vObjNum));
     }
 
-    private static PdfSignatureVerificationEntry VerifyCandidate(byte[] pdfBytes, PdfDocument doc, SignatureCandidate candidate)
+    private static (PdfSignatureVerificationEntry Entry, bool IsCades) VerifyCandidate(
+        byte[] pdfBytes,
+        PdfDocument doc,
+        SignatureCandidate candidate,
+        PdfDssInfo dssInfo)
     {
         var entry = new PdfSignatureVerificationEntry
         {
-            FieldName = candidate.FieldName
+            FieldName = candidate.FieldName,
+            HasDss = dssInfo.HasDss
         };
 
         var sigDict = candidate.SigDict;
@@ -185,7 +207,7 @@ public static class PdfSignatureVerifier
             entry.IsSigned = false;
             entry.Status = "Unsigned";
             entry.Diagnostics.Add("Signature field has no /V signature dictionary.");
-            return entry;
+            return (entry, false);
         }
 
         entry.IsSigned = true;
@@ -196,13 +218,17 @@ public static class PdfSignatureVerifier
         entry.Location = sigDict.GetString("Location");
         entry.DeclaredSigningDate = sigDict.GetString("M");
 
+        bool isDocTimestamp = string.Equals(sigDict.GetName("Type"), "DocTimeStamp", StringComparison.Ordinal)
+                              || string.Equals(entry.SubFilter, "ETSI.RFC3161", StringComparison.OrdinalIgnoreCase);
+        entry.IsDocumentTimestamp = isDocTimestamp;
+
         // 1. Validate /ByteRange
         if (!PdfExternalSignature.TryReadByteRange(doc.Resolve(sigDict["ByteRange"]) as PdfArray, out long[] br))
         {
             entry.IsByteRangeValid = false;
             entry.Status = "Invalid: missing or malformed /ByteRange";
             entry.Diagnostics.Add("Signature dictionary does not contain a valid 4-integer /ByteRange array.");
-            return entry;
+            return (entry, false);
         }
 
         entry.ByteRange = br;
@@ -254,7 +280,7 @@ public static class PdfSignatureVerifier
         if (!entry.IsByteRangeValid)
         {
             entry.Status = "Invalid: ByteRange sanity check failed";
-            return entry;
+            return (entry, false);
         }
 
         // 2. Check for trailing incremental updates ("modified after signing")
@@ -279,8 +305,24 @@ public static class PdfSignatureVerifier
         byte[] signedBytes = PdfExternalSignature.ExtractSignedBytes(pdfBytes, br);
         byte[] derCms = TrimDerPadding(contentsStr!.Bytes);
 
+        if (dssInfo.HasDss && derCms.Length > 0 && !IsAllZero(derCms))
+        {
+            string vriKey = PdfLtvStore.ComputeVriKey(derCms);
+            entry.HasVriForSignature = dssInfo.VriKeys.Contains(vriKey, StringComparer.OrdinalIgnoreCase);
+        }
+
+        bool isCades = string.Equals(entry.SubFilter, "ETSI.CAdES.detached", StringComparison.OrdinalIgnoreCase);
+
 #if PDFX_HAS_PKCS
-        VerifyCmsSignature(entry, signedBytes, derCms);
+        if (isDocTimestamp)
+        {
+            VerifyDocumentTimestamp(entry, signedBytes, derCms);
+        }
+        else
+        {
+            if (VerifyCmsSignature(entry, signedBytes, derCms))
+                isCades = true;
+        }
 #else
         byte[] sha256 = SHA256.HashData(signedBytes);
         entry.DigestAlgorithm = "SHA256";
@@ -288,23 +330,129 @@ public static class PdfSignatureVerifier
         entry.IsDigestValid = false;
         entry.IsCryptographicallyValid = false;
         entry.IsValid = false;
+        entry.HasTimestamp = isDocTimestamp;
         entry.Status = entry.ModifiedAfterSigning
             ? "ByteRange valid (modified after signing; CMS verification unavailable on netwasm)"
             : "ByteRange valid (CMS verification unavailable on netwasm)";
         entry.Diagnostics.Add("CMS cryptographic verification requires net10.0 runtime (System.Security.Cryptography.Pkcs).");
 #endif
 
-        return entry;
+        return (entry, isCades);
+    }
+
+    private static void ClassifyPadesLevels(
+        List<PdfSignatureVerificationEntry> entries,
+        List<bool> hasCadesAttr,
+        PdfDssInfo dssInfo)
+    {
+        bool dssHasData = dssInfo.HasDss && (dssInfo.CertCount > 0 || dssInfo.OcspCount > 0 || dssInfo.CrlCount > 0 || dssInfo.VriKeys.Count > 0);
+
+        var validDocTsEnds = new List<long>();
+        foreach (var e in entries)
+        {
+            if (e.IsDocumentTimestamp && e.IsValid && e.TimestampValid && e.ByteRange.Length == 4)
+                validDocTsEnds.Add(e.ByteRange[2] + e.ByteRange[3]);
+        }
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (!entry.IsValid)
+            {
+                entry.PadesLevel = "None";
+                continue;
+            }
+
+            if (entry.IsDocumentTimestamp)
+            {
+                entry.PadesLevel = dssHasData ? "PAdES-B-LTA" : "PAdES-B-T";
+                continue;
+            }
+
+            long myEnd = entry.ByteRange.Length == 4 ? entry.ByteRange[2] + entry.ByteRange[3] : -1;
+            bool coveredByValidDocTs = myEnd > 0 && validDocTsEnds.Any(tsEnd => tsEnd > myEnd);
+            bool hasValidEmbeddedTs = entry.HasTimestamp && entry.TimestampValid;
+            bool hasLtvStore = dssHasData || entry.HasVriForSignature;
+
+            if (hasLtvStore && coveredByValidDocTs)
+                entry.PadesLevel = "PAdES-B-LTA";
+            else if (hasLtvStore && hasValidEmbeddedTs)
+                entry.PadesLevel = "PAdES-B-LT";
+            else if (hasValidEmbeddedTs || coveredByValidDocTs)
+                entry.PadesLevel = "PAdES-B-T";
+            else if (hasCadesAttr[i])
+                entry.PadesLevel = "PAdES-B-B";
+            else
+                entry.PadesLevel = "CMS";
+        }
     }
 
 #if PDFX_HAS_PKCS
-    private static void VerifyCmsSignature(PdfSignatureVerificationEntry entry, byte[] signedBytes, byte[] derCms)
+    private static void VerifyDocumentTimestamp(PdfSignatureVerificationEntry entry, byte[] signedBytes, byte[] derToken)
+    {
+        entry.HasTimestamp = true;
+        if (derToken.Length == 0 || IsAllZero(derToken))
+        {
+            entry.Status = "Invalid: /Contents contains an empty timestamp placeholder";
+            entry.Diagnostics.Add("Document timestamp /Contents is zero-filled and has not been embedded.");
+            return;
+        }
+
+        var tsRes = PdfTimestampAuthority.VerifyTimestampToken(derToken, signedBytes);
+        entry.TimestampValid = tsRes.IsValid;
+        entry.TimestampUtc = tsRes.GenTimeUtc;
+        entry.CmsSigningTime = tsRes.GenTimeUtc;
+        entry.DigestAlgorithm = tsRes.HashAlgorithmName;
+        entry.ComputedDigestHex = tsRes.ComputedDigestHex;
+        entry.EmbeddedDigestHex = tsRes.EmbeddedDigestHex;
+        entry.IsDigestValid = tsRes.DigestMatches;
+        entry.IsCryptographicallyValid = tsRes.SignatureValid;
+
+        // Extract TSA signer certificate details offline
+        try
+        {
+            var cms = new SignedCms();
+            cms.Decode(derToken);
+            if (cms.SignerInfos.Count > 0 && cms.SignerInfos[0].Certificate is X509Certificate2 tsaCert)
+                entry.SignerCertificate = InspectCertificateOffline(tsaCert, cms.Certificates);
+        }
+        catch
+        {
+            // Error already captured in tsRes.Error
+        }
+
+        if (!tsRes.IsValid && !string.IsNullOrEmpty(tsRes.Error))
+            entry.Diagnostics.Add(tsRes.Error);
+
+        entry.IsValid = entry.IsByteRangeValid && entry.IsDigestValid && entry.IsCryptographicallyValid;
+
+        if (entry.IsValid)
+        {
+            entry.Status = entry.ModifiedAfterSigning
+                ? "Valid (modified after signing)"
+                : "Valid";
+        }
+        else if (!entry.IsDigestValid)
+        {
+            entry.Status = "Invalid: digest mismatch";
+        }
+        else if (!entry.IsCryptographicallyValid)
+        {
+            entry.Status = "Invalid: timestamp signature verification failed";
+        }
+        else
+        {
+            entry.Status = "Invalid";
+        }
+    }
+
+    private static bool VerifyCmsSignature(PdfSignatureVerificationEntry entry, byte[] signedBytes, byte[] derCms)
     {
         if (derCms.Length == 0 || IsAllZero(derCms))
         {
             entry.Status = "Invalid: /Contents contains an empty signature placeholder";
             entry.Diagnostics.Add("Signature /Contents is zero-filled and has not been embedded.");
-            return;
+            return false;
         }
 
         SignedCms signedCms;
@@ -318,14 +466,14 @@ public static class PdfSignatureVerifier
         {
             entry.Status = "Invalid: malformed CMS/PKCS#7 payload";
             entry.Diagnostics.Add($"Failed to decode CMS SignedData: {ex.Message}");
-            return;
+            return false;
         }
 
         if (signedCms.SignerInfos.Count == 0)
         {
             entry.Status = "Invalid: CMS contains no SignerInfo";
             entry.Diagnostics.Add("CMS SignedData contains zero SignerInfo entries.");
-            return;
+            return false;
         }
 
         SignerInfo signerInfo = signedCms.SignerInfos[0];
@@ -337,13 +485,14 @@ public static class PdfSignatureVerifier
         {
             entry.Status = $"Invalid: unsupported digest algorithm '{digestOid}'";
             entry.Diagnostics.Add($"Unsupported CMS digest OID '{digestOid}'.");
-            return;
+            return false;
         }
 
         entry.ComputedDigestHex = Convert.ToHexString(computedDigest).ToLowerInvariant();
 
-        // Extract CMS signed attributes: messageDigest and signingTime
+        // Extract CMS signed attributes: messageDigest, signingTime, signingCertificateV2
         byte[]? embeddedDigest = null;
+        bool hasSigningCertV2 = false;
         foreach (CryptographicAttributeObject attr in signerInfo.SignedAttributes)
         {
             if (attr.Oid?.Value == MessageDigestOid && attr.Values.Count > 0)
@@ -369,6 +518,10 @@ public static class PdfSignatureVerifier
                 {
                     // Non-fatal: signing time attribute is optional
                 }
+            }
+            else if (attr.Oid?.Value == PdfTimestampAuthority.SigningCertificateV2Oid)
+            {
+                hasSigningCertV2 = true;
             }
         }
 
@@ -397,6 +550,22 @@ public static class PdfSignatureVerifier
         {
             entry.IsCryptographicallyValid = false;
             entry.Diagnostics.Add($"CMS signature verification failed: {ex.Message}");
+        }
+
+        // Detect and verify embedded RFC 3161 signature timestamp token (id-aa-signatureTimeStampToken)
+        foreach (CryptographicAttributeObject attr in signerInfo.UnsignedAttributes)
+        {
+            if (attr.Oid?.Value == PdfTimestampAuthority.SignatureTimestampTokenOid && attr.Values.Count > 0)
+            {
+                entry.HasTimestamp = true;
+                byte[] sigValue = signerInfo.GetSignature();
+                var tsRes = PdfTimestampAuthority.VerifyTimestampToken(attr.Values[0].RawData, sigValue);
+                entry.TimestampValid = tsRes.IsValid;
+                entry.TimestampUtc = tsRes.GenTimeUtc;
+                if (!tsRes.IsValid)
+                    entry.Diagnostics.Add($"Embedded signature timestamp invalid: {tsRes.Error}");
+                break;
+            }
         }
 
         // Extract signer certificate & offline chain status (strictly no network)
@@ -429,6 +598,8 @@ public static class PdfSignatureVerifier
         {
             entry.Status = "Invalid";
         }
+
+        return hasSigningCertV2;
     }
 
     private static SignerCertificateInfo InspectCertificateOffline(X509Certificate2 cert, X509Certificate2Collection extraCerts)

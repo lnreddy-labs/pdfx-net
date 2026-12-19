@@ -131,6 +131,30 @@ public static class Program
                         ["input"] = RequireArg(args, 1)
                     }));
                     return 0;
+                case "encrypt":
+                {
+                    var encArgs = new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1),
+                        ["output"] = RequireArg(args, 2),
+                        ["userPassword"] = RequireFlag(args, "--user-password"),
+                        ["encryptMetadata"] = !args.Contains("--no-encrypt-metadata")
+                    };
+                    string? ownerPwd = GetFlagValue(args, "--owner-password");
+                    if (ownerPwd is not null) encArgs["ownerPassword"] = ownerPwd;
+                    string? algorithm = GetFlagValue(args, "--algorithm");
+                    if (algorithm is not null) encArgs["algorithm"] = algorithm;
+                    Console.WriteLine(dispatcher.Execute("pdf_encrypt", encArgs));
+                    return 0;
+                }
+                case "unlock":
+                    Console.WriteLine(dispatcher.Execute("pdf_unlock", new JsonObject
+                    {
+                        ["input"] = RequireArg(args, 1),
+                        ["output"] = RequireArg(args, 2),
+                        ["password"] = GetFlagValue(args, "--password") ?? ""
+                    }));
+                    return 0;
                 default:
                     Console.Error.WriteLine($"Unknown command '{cmd}'. Run `pdfx --help`.");
                     return 1;
@@ -182,6 +206,8 @@ public static class Program
           pdfx sign <in.pdf> <out.pdf> --pfx <cert.pfx> [--password-env VAR] [--field NAME] [--root <dir>]
           pdfx sign-embed <in.pdf> <signature.p7s> <out.pdf> [--root <dir>]
           pdfx verify-signatures <file.pdf> [--root <dir>]
+          pdfx encrypt <in.pdf> <out.pdf> --user-password PWD [--owner-password PWD] [--algorithm aes256|aes128|rc4] [--no-encrypt-metadata] [--root <dir>]
+          pdfx unlock <in.pdf> <out.pdf> [--password PWD] [--root <dir>]
           pdfx schema
           pdfx --script <batch.json> [--root <dir>]
           pdfx --mcp [--compact] --root <dir>

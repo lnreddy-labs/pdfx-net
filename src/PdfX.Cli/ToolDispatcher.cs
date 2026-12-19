@@ -42,10 +42,10 @@ public sealed class ToolDispatcher
             """{"type":"object","properties":{"input":{"type":"string"},"signature":{"type":"string"},"output":{"type":"string"}},"required":["input","signature","output"]}"""),
         new("pdf_sign", "Sign a PDF locally using a PKCS#12 (.pfx/.p12) certificate as an incremental update (adbe.pkcs7.detached or ETSI.CAdES.detached).", false,
             """{"type":"object","properties":{"input":{"type":"string"},"pfx":{"type":"string"},"passwordEnv":{"type":"string"},"field":{"type":"string"},"output":{"type":"string"},"signer":{"type":"string"},"reason":{"type":"string"},"location":{"type":"string"},"subFilter":{"type":"string"},"incremental":{"type":"boolean"}},"required":["input","pfx","output"]}"""),
-        new("pdf_verify_signatures", "Verify all PDF digital signatures: ByteRange sanity, SHA digest vs CMS messageDigest, cryptographic validity, cert details, and post-signing modifications.", false,
+        new("pdf_verify_signatures", "Verify all PDF digital signatures including RFC 3161 timestamps, /DocTimeStamp, /DSS LTV store, PAdES level (B-B/B-T/B-LT/B-LTA), cert details, and post-signing modifications.", false,
             """{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"""),
-        new("pdf_encrypt", "Encrypt a PDF using Standard AES-128 or RC4-128 security handler.", false,
-            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"userPassword":{"type":"string"},"ownerPassword":{"type":"string"},"useAes128":{"type":"boolean"}},"required":["input","output","userPassword"]}"""),
+        new("pdf_encrypt", "Encrypt a PDF using Standard AES-256 (ISO 32000-2 R=6), AES-128 (R=4), or RC4-128 (R=3) security handler.", false,
+            """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"userPassword":{"type":"string"},"ownerPassword":{"type":"string"},"algorithm":{"type":"string","enum":["aes256","aes128","rc4"]},"encryptMetadata":{"type":"boolean"},"useAes128":{"type":"boolean"}},"required":["input","output","userPassword"]}"""),
         new("pdf_unlock", "Decrypt a password-protected PDF (RC4-40/128, AES-128, AES-256) to an unlocked copy.", false,
             """{"type":"object","properties":{"input":{"type":"string"},"output":{"type":"string"},"password":{"type":"string"}},"required":["input","output"]}""")
     ];
@@ -287,12 +287,43 @@ public sealed class ToolDispatcher
         string output = _guard.ResolveSafePath(GetStr(args, "output"));
         string userPwd = GetStr(args, "userPassword");
         string ownerPwd = args["ownerPassword"]?.GetValue<string>() ?? userPwd;
-        bool useAes = args["useAes128"]?.GetValue<bool>() ?? true;
+        bool encryptMetadata = args["encryptMetadata"]?.GetValue<bool>() ?? true;
+
+        PdfEncryptionAlgorithm algo;
+        string? algoStr = args["algorithm"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(algoStr))
+        {
+            algo = algoStr.Trim().ToLowerInvariant() switch
+            {
+                "aes256" or "aes-256" or "aes_256" => PdfEncryptionAlgorithm.Aes256,
+                "aes128" or "aes-128" or "aes_128" => PdfEncryptionAlgorithm.Aes128,
+                "rc4" or "rc4-128" or "rc4_128" => PdfEncryptionAlgorithm.Rc4_128,
+                _ => throw new ArgumentException($"Unsupported encryption algorithm '{algoStr}'. Expected 'aes256', 'aes128', or 'rc4'.")
+            };
+        }
+        else
+        {
+            bool useAes = args["useAes128"]?.GetValue<bool>() ?? true;
+            algo = useAes ? PdfEncryptionAlgorithm.Aes128 : PdfEncryptionAlgorithm.Rc4_128;
+        }
 
         using var doc = PdfDocument.Open(File.ReadAllBytes(input));
-        PdfSecurityHandler.EncryptDocument(doc, userPwd, ownerPwd, useAes);
-        WriteAtomic(output, doc.ToArray());
-        return $"{{\"status\":\"ok\",\"cipher\":\"{(useAes ? "AES-128" : "RC4-128")}\"}}";
+        PdfSecurityHandler.EncryptDocument(doc, userPwd, ownerPwd, algo, encryptMetadata: encryptMetadata);
+        WriteAtomic(output, doc.ToArray(new PdfSaveOptions { Version = doc.Version }));
+
+        string cipherName = algo switch
+        {
+            PdfEncryptionAlgorithm.Aes256 => "AES-256",
+            PdfEncryptionAlgorithm.Aes128 => "AES-128",
+            _ => "RC4-128"
+        };
+        int revision = algo switch
+        {
+            PdfEncryptionAlgorithm.Aes256 => 6,
+            PdfEncryptionAlgorithm.Aes128 => 4,
+            _ => 3
+        };
+        return $"{{\"status\":\"ok\",\"cipher\":\"{cipherName}\",\"revision\":{revision},\"encryptMetadata\":{encryptMetadata.ToString().ToLowerInvariant()}}}";
     }
 
     private string RunUnlock(JsonObject args)

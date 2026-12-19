@@ -1,10 +1,18 @@
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using PdfX.Core.Document;
 using PdfX.Core.Syntax;
 
 namespace PdfX.Core.Security;
+
+public enum PdfEncryptionAlgorithm
+{
+    Rc4_128,
+    Aes128,
+    Aes256
+}
 
 public sealed class PdfPermissions
 {
@@ -94,12 +102,14 @@ public static class PdfSecurityHandler
         if (fileKey is null) return false;
 
         int encObjNum = doc.Trailer["Encrypt"] is PdfIndirectRef er ? er.ObjectNumber : -1;
+        int metaObjNum = doc.Catalog?["Metadata"] is PdfIndirectRef mr ? mr.ObjectNumber : -1;
         bool useAes = info.CipherName.StartsWith("AES", StringComparison.Ordinal);
 
         foreach (var (objNum, obj) in doc.Objects)
         {
             if (objNum == encObjNum) continue;
-            DecryptObjectGraph(obj, objNum, 0, fileKey, info.Revision, useAes);
+            if (!info.EncryptMetadata && IsUnencryptedMetadataObject(objNum, obj, metaObjNum)) continue;
+            DecryptObjectGraph(obj, objNum, 0, fileKey, info.Revision, useAes, info.EncryptMetadata);
         }
 
         doc.Trailer.Remove("Encrypt");
@@ -112,6 +122,38 @@ public static class PdfSecurityHandler
     /// </summary>
     public static void EncryptDocument(PdfDocument doc, string userPassword, string ownerPassword, bool useAes128 = true, int permissions = -4)
     {
+        EncryptDocument(
+            doc,
+            userPassword,
+            ownerPassword,
+            useAes128 ? PdfEncryptionAlgorithm.Aes128 : PdfEncryptionAlgorithm.Rc4_128,
+            permissions,
+            encryptMetadata: true);
+    }
+
+    /// <summary>
+    /// Encrypts document strings and streams using the specified Standard security handler algorithm:
+    /// RC4-128 (V=2, R=3), AES-128 (V=4, R=4), or AES-256 (ISO 32000-2 V=5, R=6).
+    /// </summary>
+    public static void EncryptDocument(
+        PdfDocument doc,
+        string userPassword,
+        string ownerPassword,
+        PdfEncryptionAlgorithm algorithm,
+        int permissions = -4,
+        bool encryptMetadata = true)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+
+        if (algorithm == PdfEncryptionAlgorithm.Aes256)
+        {
+            EncryptDocumentAes256(doc, userPassword, ownerPassword, permissions, encryptMetadata);
+            return;
+        }
+
+        bool useAes128 = algorithm == PdfEncryptionAlgorithm.Aes128;
+        int revision = useAes128 ? 4 : 3;
+
         byte[] docId = SHA256.HashData(Encoding.UTF8.GetBytes($"{doc.GetMetadata().Title ?? "PdfX"}|{doc.PageCount}|PdfX07"))[..16];
         doc.Trailer["ID"] = new PdfArray(new PdfString(docId, isHex: true), new PdfString(docId, isHex: true));
 
@@ -125,7 +167,7 @@ public static class PdfSecurityHandler
             oValue = Rc4(iterKey, oValue);
         }
 
-        byte[] fileKey = DeriveLegacyKey(userPassword, oValue, permissions, docId, 16, revision: useAes128 ? 4 : 3, encryptMetadata: true);
+        byte[] fileKey = DeriveLegacyKey(userPassword, oValue, permissions, docId, 16, revision: revision, encryptMetadata: encryptMetadata);
 
         // Compute /U (Algorithm 5)
         byte[] uInput = new byte[StandardPadding.Length + docId.Length];
@@ -141,9 +183,11 @@ public static class PdfSecurityHandler
         var encDict = new PdfDictionary();
         encDict.SetName("Filter", "Standard");
         encDict.SetInt("V", useAes128 ? 4 : 2);
-        encDict.SetInt("R", useAes128 ? 4 : 3);
+        encDict.SetInt("R", revision);
         encDict.SetInt("Length", 128);
         encDict.SetInt("P", permissions);
+        if (useAes128 && !encryptMetadata)
+            encDict["EncryptMetadata"] = PdfBool.False;
         encDict["O"] = new PdfString(oValue, isHex: true);
         encDict["U"] = new PdfString(uValue, isHex: true);
 
@@ -163,17 +207,160 @@ public static class PdfSecurityHandler
         var encRef = doc.AddObject(encDict);
         doc.Trailer["Encrypt"] = encRef;
 
+        int metaObjNum = doc.Catalog?["Metadata"] is PdfIndirectRef mr ? mr.ObjectNumber : -1;
         foreach (var (objNum, obj) in doc.Objects)
         {
             if (objNum == encRef.ObjectNumber) continue;
-            EncryptObjectGraph(obj, objNum, 0, fileKey, useAes128);
+            if (!encryptMetadata && IsUnencryptedMetadataObject(objNum, obj, metaObjNum)) continue;
+            EncryptObjectGraph(obj, objNum, 0, fileKey, revision, useAes128, encryptMetadata);
         }
+    }
+
+    /// <summary>
+    /// Encrypts document strings and streams using ISO 32000-2 Standard AES-256 Revision 6 (V=5, R=6).
+    /// </summary>
+    public static void EncryptDocumentAes256(
+        PdfDocument doc,
+        string userPassword,
+        string ownerPassword,
+        int permissions = -4,
+        bool encryptMetadata = true)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+
+        string effectiveUserPwd = userPassword ?? "";
+        string effectiveOwnerPwd = string.IsNullOrEmpty(ownerPassword) ? effectiveUserPwd : ownerPassword;
+
+        byte[] uPwdBytes = TruncateUtf8Password(effectiveUserPwd);
+        byte[] oPwdBytes = TruncateUtf8Password(effectiveOwnerPwd);
+
+        byte[] fileKey = new byte[32];
+        byte[] uValSalt = new byte[8];
+        byte[] uKeySalt = new byte[8];
+        byte[] oValSalt = new byte[8];
+        byte[] oKeySalt = new byte[8];
+        byte[] permsRandom = new byte[4];
+        byte[] docId = new byte[16];
+
+        RandomNumberGenerator.Fill(fileKey);
+        RandomNumberGenerator.Fill(uValSalt);
+        RandomNumberGenerator.Fill(uKeySalt);
+        RandomNumberGenerator.Fill(oValSalt);
+        RandomNumberGenerator.Fill(oKeySalt);
+        RandomNumberGenerator.Fill(permsRandom);
+        RandomNumberGenerator.Fill(docId);
+
+        if (doc.Trailer["ID"] is null)
+            doc.Trailer["ID"] = new PdfArray(new PdfString(docId, isHex: true), new PdfString(docId.ToArray(), isHex: true));
+
+        // Algorithm 8: Compute /U (48 bytes) and /UE (32 bytes)
+        byte[] uHash = ComputeAlgorithm2BHash(uPwdBytes, uValSalt);
+        byte[] uValue = Concat(uHash, uValSalt, uKeySalt);
+        byte[] uInterKey = ComputeAlgorithm2BHash(uPwdBytes, uKeySalt);
+        byte[] ueValue = AesCbcEncryptNoPadding(fileKey, uInterKey, new byte[16]);
+
+        // Algorithm 9: Compute /O (48 bytes) and /OE (32 bytes)
+        byte[] oHash = ComputeAlgorithm2BHash(oPwdBytes, oValSalt, uValue);
+        byte[] oValue = Concat(oHash, oValSalt, oKeySalt);
+        byte[] oInterKey = ComputeAlgorithm2BHash(oPwdBytes, oKeySalt, uValue);
+        byte[] oeValue = AesCbcEncryptNoPadding(fileKey, oInterKey, new byte[16]);
+
+        // Algorithm 10: Compute /Perms (16 bytes, AES-256-ECB no padding)
+        byte[] permsPlain = new byte[16];
+        BinaryPrimitives.WriteInt32LittleEndian(permsPlain.AsSpan(0, 4), permissions);
+        permsPlain[4] = 0xFF;
+        permsPlain[5] = 0xFF;
+        permsPlain[6] = 0xFF;
+        permsPlain[7] = 0xFF;
+        permsPlain[8] = (byte)(encryptMetadata ? 'T' : 'F');
+        permsPlain[9] = (byte)'a';
+        permsPlain[10] = (byte)'d';
+        permsPlain[11] = (byte)'b';
+        permsRandom.CopyTo(permsPlain, 12);
+        byte[] permsValue = AesEcbEncryptNoPadding(permsPlain, fileKey);
+
+        var stdCf = new PdfDictionary();
+        stdCf.SetName("CFM", "AESV3");
+        stdCf.SetName("AuthEvent", "DocOpen");
+        stdCf.SetInt("Length", 32);
+
+        var cf = new PdfDictionary();
+        cf["StdCF"] = stdCf;
+
+        var encDict = new PdfDictionary();
+        encDict.SetName("Filter", "Standard");
+        encDict.SetInt("V", 5);
+        encDict.SetInt("R", 6);
+        encDict.SetInt("Length", 256);
+        encDict.SetInt("P", permissions);
+        encDict["EncryptMetadata"] = PdfBool.From(encryptMetadata);
+        encDict["O"] = new PdfString(oValue, isHex: true);
+        encDict["OE"] = new PdfString(oeValue, isHex: true);
+        encDict["U"] = new PdfString(uValue, isHex: true);
+        encDict["UE"] = new PdfString(ueValue, isHex: true);
+        encDict["Perms"] = new PdfString(permsValue, isHex: true);
+        encDict["CF"] = cf;
+        encDict.SetName("StmF", "StdCF");
+        encDict.SetName("StrF", "StdCF");
+
+        var encRef = doc.AddObject(encDict);
+        doc.Trailer["Encrypt"] = encRef;
+        doc.Version = "2.0";
+
+        int metaObjNum = doc.Catalog?["Metadata"] is PdfIndirectRef mr ? mr.ObjectNumber : -1;
+        foreach (var (objNum, obj) in doc.Objects)
+        {
+            if (objNum == encRef.ObjectNumber) continue;
+            if (!encryptMetadata && IsUnencryptedMetadataObject(objNum, obj, metaObjNum)) continue;
+            EncryptObjectGraph(obj, objNum, 0, fileKey, revision: 6, useAes: true, encryptMetadata: encryptMetadata);
+        }
+    }
+
+    /// <summary>
+    /// Computes the ISO 32000-2 §7.6.4.3.4 Algorithm 2.B hardened hash used by Standard Security Handler Revision 6 (AES-256).
+    /// </summary>
+    public static byte[] ComputeAlgorithm2BHash(ReadOnlySpan<byte> password, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> uData = default)
+    {
+        if (password.Length > 127)
+            password = password[..127];
+
+        byte[] k = SHA256.HashData(Concat(password, salt, uData));
+        int round = 0;
+        byte lastByteOfE;
+
+        do
+        {
+            int unitLen = password.Length + k.Length + uData.Length;
+            byte[] k1 = new byte[unitLen * 64];
+            Span<byte> unit = k1.AsSpan(0, unitLen);
+            password.CopyTo(unit);
+            k.CopyTo(unit.Slice(password.Length));
+            uData.CopyTo(unit.Slice(password.Length + k.Length));
+            for (int i = 1; i < 64; i++)
+                unit.CopyTo(k1.AsSpan(i * unitLen, unitLen));
+
+            byte[] e = AesCbcEncryptNoPadding(k1, k[..16], k[16..32]);
+
+            int mod3 = (int)(new BigInteger(e.AsSpan(0, 16), isUnsigned: true, isBigEndian: true) % 3);
+            k = mod3 switch
+            {
+                0 => SHA256.HashData(e),
+                1 => SHA384.HashData(e),
+                _ => SHA512.HashData(e)
+            };
+
+            lastByteOfE = e[^1];
+            round++;
+        }
+        while (round < 64 || lastByteOfE > round - 32);
+
+        return k[..32];
     }
 
     private static byte[]? DeriveFileEncryptionKey(PdfDocument doc, PdfDictionary enc, PdfSecurityInfo info, string password)
     {
         if (info.Revision >= 5)
-            return DeriveAes256Key(enc, password);
+            return DeriveAes256Key(enc, info, password);
 
         byte[] oBytes = (enc["O"] as PdfString)?.Bytes ?? Array.Empty<byte>();
         byte[] uBytes = (enc["U"] as PdfString)?.Bytes ?? Array.Empty<byte>();
@@ -199,31 +386,74 @@ public static class PdfSecurityHandler
         return key;
     }
 
-    private static byte[]? DeriveAes256Key(PdfDictionary enc, string password)
+    private static byte[]? DeriveAes256Key(PdfDictionary enc, PdfSecurityInfo info, string password)
     {
         byte[] u = (enc["U"] as PdfString)?.Bytes ?? Array.Empty<byte>();
         byte[] ue = (enc["UE"] as PdfString)?.Bytes ?? Array.Empty<byte>();
-        if (u.Length < 48 || ue.Length < 32) return null;
+        byte[] o = (enc["O"] as PdfString)?.Bytes ?? Array.Empty<byte>();
+        byte[] oe = (enc["OE"] as PdfString)?.Bytes ?? Array.Empty<byte>();
+        byte[] perms = (enc["Perms"] as PdfString)?.Bytes ?? Array.Empty<byte>();
 
-        // Per ISO 32000-2: validate user password against U[0..32] using validation salt U[32..40]
-        byte[] pwdBytes = Encoding.UTF8.GetBytes(password);
-        if (pwdBytes.Length > 127) pwdBytes = pwdBytes[..127];
+        byte[] pwdBytes = TruncateUtf8Password(password ?? "");
+        byte[]? fileKey = null;
 
-        byte[] valInput = Combine(pwdBytes, u.AsSpan(32, 8).ToArray());
-        byte[] valHash = SHA256.HashData(valInput);
-        if (!valHash.AsSpan(0, 32).SequenceEqual(u.AsSpan(0, 32)))
+        // 1. Check user password against /U and decrypt /UE
+        if (u.Length >= 48 && ue.Length >= 32)
+        {
+            byte[] uValHash = ComputeAes256Hash(pwdBytes, u.AsSpan(32, 8), ReadOnlySpan<byte>.Empty, info.Revision);
+            if (CryptographicOperations.FixedTimeEquals(uValHash, u.AsSpan(0, 32)))
+            {
+                byte[] intermediateKey = ComputeAes256Hash(pwdBytes, u.AsSpan(40, 8), ReadOnlySpan<byte>.Empty, info.Revision);
+                fileKey = AesCbcDecryptNoPadding(ue.AsSpan(0, 32), intermediateKey, new byte[16]);
+            }
+        }
+
+        // 2. Check owner password against /O and decrypt /OE
+        if (fileKey is null && o.Length >= 48 && oe.Length >= 32 && u.Length >= 48)
+        {
+            ReadOnlySpan<byte> u48 = u.AsSpan(0, 48);
+            byte[] oValHash = ComputeAes256Hash(pwdBytes, o.AsSpan(32, 8), u48, info.Revision);
+            if (CryptographicOperations.FixedTimeEquals(oValHash, o.AsSpan(0, 32)))
+            {
+                byte[] intermediateKey = ComputeAes256Hash(pwdBytes, o.AsSpan(40, 8), u48, info.Revision);
+                fileKey = AesCbcDecryptNoPadding(oe.AsSpan(0, 32), intermediateKey, new byte[16]);
+            }
+        }
+
+        if (fileKey is null)
             return null;
 
-        byte[] keySalt = u.AsSpan(40, 8).ToArray();
-        byte[] intermediateKey = SHA256.HashData(Combine(pwdBytes, keySalt));
+        // 3. Verify /Perms when present (ISO 32000-2 §7.6.4.3.3 Algorithm 2.A step 3)
+        if (perms.Length > 0)
+        {
+            if (perms.Length < 16)
+                return null;
 
-        using var aes = Aes.Create();
-        aes.Key = intermediateKey;
-        aes.IV = new byte[16];
-        aes.Mode = CipherMode.CBC;
-        aes.Padding = PaddingMode.None;
-        using var dec = aes.CreateDecryptor();
-        return dec.TransformFinalBlock(ue, 0, 32);
+            byte[] decPerms = AesEcbDecryptNoPadding(perms.AsSpan(0, 16), fileKey);
+            if (decPerms[9] != (byte)'a' || decPerms[10] != (byte)'d' || decPerms[11] != (byte)'b')
+                return null;
+
+            int permsFlags = BinaryPrimitives.ReadInt32LittleEndian(decPerms.AsSpan(0, 4));
+            if (permsFlags != info.Permissions.RawFlags)
+                return null;
+
+            byte encMetaFlag = decPerms[8];
+            if (encMetaFlag != (byte)'T' && encMetaFlag != (byte)'F')
+                return null;
+
+            bool permsEncMeta = encMetaFlag == (byte)'T';
+            if (permsEncMeta != info.EncryptMetadata)
+                return null;
+        }
+
+        return fileKey;
+    }
+
+    private static byte[] ComputeAes256Hash(ReadOnlySpan<byte> pwdBytes, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> uData, int revision)
+    {
+        return revision >= 6
+            ? ComputeAlgorithm2BHash(pwdBytes, salt, uData)
+            : SHA256.HashData(Concat(pwdBytes, salt, uData));
     }
 
     private static byte[] DeriveLegacyKey(string password, byte[] oValue, int p, byte[] docId, int keyLenBytes, int revision, bool encryptMetadata)
@@ -263,7 +493,14 @@ public static class PdfSecurityHandler
         return hash[..Math.Min(16, fileKey.Length + 5)];
     }
 
-    private static void DecryptObjectGraph(PdfObject obj, int objNum, int gen, byte[] fileKey, int revision, bool useAes)
+    private static bool IsUnencryptedMetadataObject(int objNum, PdfObject obj, int catalogMetadataObjNum)
+    {
+        if (catalogMetadataObjNum > 0 && objNum == catalogMetadataObjNum)
+            return true;
+        return obj is PdfStream stm && string.Equals(stm.Dictionary.GetName("Type"), "Metadata", StringComparison.Ordinal);
+    }
+
+    private static void DecryptObjectGraph(PdfObject obj, int objNum, int gen, byte[] fileKey, int revision, bool useAes, bool encryptMetadata)
     {
         switch (obj)
         {
@@ -271,37 +508,41 @@ public static class PdfSecurityHandler
                 s.Bytes = DecryptBytes(s.Bytes, DeriveObjectKey(fileKey, objNum, gen, revision, useAes), useAes);
                 break;
             case PdfStream stm:
+                if (!encryptMetadata && string.Equals(stm.Dictionary.GetName("Type"), "Metadata", StringComparison.Ordinal))
+                    break;
                 stm.RawBytes = DecryptBytes(stm.RawBytes, DeriveObjectKey(fileKey, objNum, gen, revision, useAes), useAes);
                 stm.Dictionary.SetInt("Length", stm.RawBytes.Length);
-                DecryptObjectGraph(stm.Dictionary, objNum, gen, fileKey, revision, useAes);
+                DecryptObjectGraph(stm.Dictionary, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
             case PdfArray arr:
-                foreach (var item in arr.Items) DecryptObjectGraph(item, objNum, gen, fileKey, revision, useAes);
+                foreach (var item in arr.Items) DecryptObjectGraph(item, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
             case PdfDictionary dict:
-                foreach (var kv in dict.Entries) DecryptObjectGraph(kv.Value, objNum, gen, fileKey, revision, useAes);
+                foreach (var kv in dict.Entries) DecryptObjectGraph(kv.Value, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
         }
     }
 
-    private static void EncryptObjectGraph(PdfObject obj, int objNum, int gen, byte[] fileKey, bool useAes)
+    private static void EncryptObjectGraph(PdfObject obj, int objNum, int gen, byte[] fileKey, int revision, bool useAes, bool encryptMetadata)
     {
         switch (obj)
         {
             case PdfString s:
-                s.Bytes = EncryptBytes(s.Bytes, DeriveObjectKey(fileKey, objNum, gen, useAes ? 4 : 3, useAes), useAes);
+                s.Bytes = EncryptBytes(s.Bytes, DeriveObjectKey(fileKey, objNum, gen, revision, useAes), useAes);
                 s.IsHex = true;
                 break;
             case PdfStream stm:
-                stm.RawBytes = EncryptBytes(stm.RawBytes, DeriveObjectKey(fileKey, objNum, gen, useAes ? 4 : 3, useAes), useAes);
+                if (!encryptMetadata && string.Equals(stm.Dictionary.GetName("Type"), "Metadata", StringComparison.Ordinal))
+                    break;
+                stm.RawBytes = EncryptBytes(stm.RawBytes, DeriveObjectKey(fileKey, objNum, gen, revision, useAes), useAes);
                 stm.Dictionary.SetInt("Length", stm.RawBytes.Length);
-                EncryptObjectGraph(stm.Dictionary, objNum, gen, fileKey, useAes);
+                EncryptObjectGraph(stm.Dictionary, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
             case PdfArray arr:
-                foreach (var item in arr.Items) EncryptObjectGraph(item, objNum, gen, fileKey, useAes);
+                foreach (var item in arr.Items) EncryptObjectGraph(item, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
             case PdfDictionary dict:
-                foreach (var kv in dict.Entries) EncryptObjectGraph(kv.Value, objNum, gen, fileKey, useAes);
+                foreach (var kv in dict.Entries) EncryptObjectGraph(kv.Value, objNum, gen, fileKey, revision, useAes, encryptMetadata);
                 break;
         }
     }
@@ -325,7 +566,8 @@ public static class PdfSecurityHandler
     {
         if (!useAes) return Rc4(key, data);
 
-        byte[] iv = SHA256.HashData(Combine(key, BitConverter.GetBytes(data.Length)))[..16];
+        byte[] iv = new byte[16];
+        RandomNumberGenerator.Fill(iv);
         using var aes = Aes.Create();
         aes.Key = key;
         aes.IV = iv;
@@ -334,6 +576,65 @@ public static class PdfSecurityHandler
         using var enc = aes.CreateEncryptor();
         byte[] cipher = enc.TransformFinalBlock(data, 0, data.Length);
         return Combine(iv, cipher);
+    }
+
+    private static byte[] AesCbcEncryptNoPadding(byte[] plaintext, byte[] key, byte[] iv)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.None;
+        using var enc = aes.CreateEncryptor();
+        return enc.TransformFinalBlock(plaintext, 0, plaintext.Length);
+    }
+
+    private static byte[] AesCbcDecryptNoPadding(ReadOnlySpan<byte> ciphertext, byte[] key, byte[] iv)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.IV = iv;
+        aes.Mode = CipherMode.CBC;
+        aes.Padding = PaddingMode.None;
+        using var dec = aes.CreateDecryptor();
+        byte[] buf = ciphertext.ToArray();
+        return dec.TransformFinalBlock(buf, 0, buf.Length);
+    }
+
+    private static byte[] AesEcbEncryptNoPadding(byte[] plaintext, byte[] key)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.Mode = CipherMode.ECB;
+        aes.Padding = PaddingMode.None;
+        using var enc = aes.CreateEncryptor();
+        return enc.TransformFinalBlock(plaintext, 0, plaintext.Length);
+    }
+
+    private static byte[] AesEcbDecryptNoPadding(ReadOnlySpan<byte> ciphertext, byte[] key)
+    {
+        using var aes = Aes.Create();
+        aes.Key = key;
+        aes.Mode = CipherMode.ECB;
+        aes.Padding = PaddingMode.None;
+        using var dec = aes.CreateDecryptor();
+        byte[] buf = ciphertext.ToArray();
+        return dec.TransformFinalBlock(buf, 0, buf.Length);
+    }
+
+    private static byte[] TruncateUtf8Password(string password)
+    {
+        byte[] raw = Encoding.UTF8.GetBytes(password);
+        return raw.Length > 127 ? raw[..127] : raw;
+    }
+
+    private static byte[] Concat(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, ReadOnlySpan<byte> c)
+    {
+        byte[] result = new byte[a.Length + b.Length + c.Length];
+        a.CopyTo(result);
+        b.CopyTo(result.AsSpan(a.Length));
+        c.CopyTo(result.AsSpan(a.Length + b.Length));
+        return result;
     }
 
     private static byte[] Rc4(byte[] key, byte[] input)

@@ -38,6 +38,31 @@ public sealed class PdfSignaturePrepareOptions
     /// Optional signing timestamp for /M. Defaults to UTC now.
     /// </summary>
     public DateTimeOffset? SigningTime { get; set; }
+
+    /// <summary>
+    /// Optional callback that receives the raw CMS SignerInfo signature value bytes and returns a DER-encoded
+    /// RFC 3161 TimeStampToken to attach as the unsigned <c>id-aa-signatureTimeStampToken</c> attribute (PAdES-B-T).
+    /// </summary>
+    public Func<byte[], byte[]>? TimestampTokenProvider { get; set; }
+
+    /// <summary>
+    /// Optional pre-built DER-encoded RFC 3161 TimeStampToken to attach as <c>id-aa-signatureTimeStampToken</c>.
+    /// </summary>
+    public byte[]? TimestampToken { get; set; }
+
+    /// <summary>
+    /// Policy OID used when generating local RFC 3161 timestamps via <c>TsaCertificate</c>.
+    /// </summary>
+    public string TimestampPolicyOid { get; set; } = "1.2.3.4.1";
+
+#if PDFX_HAS_PKCS
+    /// <summary>
+    /// Optional local TSA signing certificate for offline RFC 3161 timestamping (PAdES-B-T).
+    /// When set (and <see cref="TimestampTokenProvider"/> is not set), a local RFC 3161 timestamp token
+    /// is automatically generated over the SignerInfo signature value.
+    /// </summary>
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? TsaCertificate { get; set; }
+#endif
 }
 
 public sealed class PreparedSignaturePackage
@@ -79,26 +104,70 @@ public static class PdfExternalSignature
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(options);
 
+        return PrepareInternal(doc, options, isDocumentTimestamp: false);
+    }
+
+    /// <summary>
+    /// Prepares a PDF document with an ISO 32000-2 §12.8.5 <c>/Type /DocTimeStamp</c>,
+    /// <c>/SubFilter /ETSI.RFC3161</c> placeholder dictionary for PAdES-B-LTA document timestamping.
+    /// </summary>
+    public static PreparedSignaturePackage PrepareForDocumentTimestamp(
+        PdfDocument doc,
+        PdfSignaturePrepareOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        var effective = options is null
+            ? new PdfSignaturePrepareOptions
+            {
+                SubFilter = "ETSI.RFC3161",
+                Incremental = true,
+                ReservedSignatureBytes = 8192
+            }
+            : new PdfSignaturePrepareOptions
+            {
+                SignerName = options.SignerName,
+                Reason = options.Reason,
+                Location = options.Location,
+                FieldName = options.FieldName,
+                SubFilter = "ETSI.RFC3161",
+                Incremental = options.Incremental,
+                ReservedSignatureBytes = options.ReservedSignatureBytes,
+                SigningTime = options.SigningTime
+            };
+
+        return PrepareInternal(doc, effective, isDocumentTimestamp: true);
+    }
+
+    private static PreparedSignaturePackage PrepareInternal(
+        PdfDocument doc,
+        PdfSignaturePrepareOptions options,
+        bool isDocumentTimestamp)
+    {
         if (options.ReservedSignatureBytes < 32)
             throw new ArgumentOutOfRangeException(nameof(options), "ReservedSignatureBytes must be at least 32.");
 
         int reservedHexLength = options.ReservedSignatureBytes * 2;
-        string subFilter = string.IsNullOrWhiteSpace(options.SubFilter)
-            ? "adbe.pkcs7.detached"
-            : options.SubFilter.TrimStart('/');
+        string subFilter = isDocumentTimestamp
+            ? "ETSI.RFC3161"
+            : string.IsNullOrWhiteSpace(options.SubFilter)
+                ? "adbe.pkcs7.detached"
+                : options.SubFilter.TrimStart('/');
         DateTimeOffset signingTime = (options.SigningTime ?? DateTimeOffset.UtcNow).ToUniversalTime();
 
         var sigDict = new PdfDictionary();
-        sigDict.SetName("Type", "Sig");
+        sigDict.SetName("Type", isDocumentTimestamp ? "DocTimeStamp" : "Sig");
         sigDict.SetName("Filter", "Adobe.PPKLite");
         sigDict.SetName("SubFilter", subFilter);
-        if (!string.IsNullOrEmpty(options.SignerName))
-            sigDict.SetString("Name", options.SignerName);
-        if (!string.IsNullOrEmpty(options.Reason))
-            sigDict.SetString("Reason", options.Reason);
-        if (!string.IsNullOrEmpty(options.Location))
-            sigDict.SetString("Location", options.Location);
-        sigDict.SetString("M", FormatPdfDate(signingTime));
+        if (!isDocumentTimestamp)
+        {
+            if (!string.IsNullOrEmpty(options.SignerName))
+                sigDict.SetString("Name", options.SignerName);
+            if (!string.IsNullOrEmpty(options.Reason))
+                sigDict.SetString("Reason", options.Reason);
+            if (!string.IsNullOrEmpty(options.Location))
+                sigDict.SetString("Location", options.Location);
+            sigDict.SetString("M", FormatPdfDate(signingTime));
+        }
         sigDict["ByteRange"] = new PdfArray(
             new PdfInt(0), new PdfInt(1000000000),
             new PdfInt(1000000000), new PdfInt(1000000000));
@@ -141,7 +210,8 @@ public static class PdfExternalSignature
             doc.MarkDirty(fieldsRef);
         }
 
-        string fieldName = ResolveUniqueFieldName(doc, fields, options.FieldName);
+        string defaultPrefix = isDocumentTimestamp ? "DocTimeStamp" : "Signature";
+        string fieldName = ResolveUniqueFieldName(doc, fields, options.FieldName, defaultPrefix);
 
         var widget = new PdfDictionary();
         widget.SetName("Type", "Annot");
@@ -331,7 +401,8 @@ public static class PdfExternalSignature
     internal static bool IsSignatureDictionary(PdfDictionary dict)
     {
         string? type = dict.GetName("Type");
-        if (string.Equals(type, "Sig", StringComparison.Ordinal))
+        if (string.Equals(type, "Sig", StringComparison.Ordinal)
+            || string.Equals(type, "DocTimeStamp", StringComparison.Ordinal))
             return true;
         return dict.ContainsKey("ByteRange") && dict.ContainsKey("Contents") && dict.ContainsKey("Filter");
     }
@@ -363,7 +434,7 @@ public static class PdfExternalSignature
         return true;
     }
 
-    private static string ResolveUniqueFieldName(PdfDocument doc, PdfArray fields, string? requestedName)
+    private static string ResolveUniqueFieldName(PdfDocument doc, PdfArray fields, string? requestedName, string defaultPrefix = "Signature")
     {
         var existing = new HashSet<string>(StringComparer.Ordinal);
         CollectFieldNames(doc, fields, "", existing);
@@ -380,9 +451,9 @@ public static class PdfExternalSignature
         }
 
         int index = 1;
-        while (existing.Contains($"Signature{index}"))
+        while (existing.Contains($"{defaultPrefix}{index}"))
             index++;
-        return $"Signature{index}";
+        return $"{defaultPrefix}{index}";
     }
 
     private static void CollectFieldNames(PdfDocument doc, PdfArray fields, string prefix, HashSet<string> names)
