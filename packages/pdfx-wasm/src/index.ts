@@ -1,4 +1,6 @@
 import type {
+  ApplyPdfA2bOptions,
+  ApplyPdfA2bResult,
   DocumentSpec,
   EncryptAes256Options,
   FakeRedactionAuditReport,
@@ -7,6 +9,7 @@ import type {
   MergeOptions,
   OptimizePdfOptions,
   OptimizePdfResult,
+  OrganizePageItem,
   PdfSignatureVerificationReport,
   RedactOptions,
   RedactResult,
@@ -14,6 +17,7 @@ import type {
   SecurityTransformResult,
   SignPrepareResult,
   StampOptions,
+  ValidateComplianceResult,
 } from "./types.js";
 
 export * from "./types.js";
@@ -24,6 +28,9 @@ interface RawNetWasmWorker {
   AuditFakeRedactions(pdfBytes: Uint8Array): Promise<string>;
   MergePdfs(batchJson: string): Promise<Uint8Array>;
   ExtractAndRotatePages(pdfBytes: Uint8Array, requestJson: string): Promise<Uint8Array>;
+  OrganizePages(pdfBytes: Uint8Array, requestJson: string): Promise<Uint8Array>;
+  ValidateCompliance(pdfBytes: Uint8Array): Promise<string>;
+  ApplyPdfA2b(pdfBytes: Uint8Array, optionsJson: string): Promise<string>;
   StampPdf(pdfBytes: Uint8Array, stampJson: string): Promise<Uint8Array>;
   StampPdfDetailed(pdfBytes: Uint8Array, stampJson: string): Promise<string>;
   ScrubMetadata(pdfBytes: Uint8Array): Promise<Uint8Array>;
@@ -106,6 +113,27 @@ export class PdfXClient {
 
   async extractAndRotate(pdfBytes: Uint8Array, indices: number[], rotateDegrees = 0, incremental = false): Promise<Uint8Array> {
     return this.worker.ExtractAndRotatePages(pdfBytes, JSON.stringify({ indices, rotateDegrees, incremental }));
+  }
+
+  async organizePages(pdfBytes: Uint8Array, pages: OrganizePageItem[]): Promise<Uint8Array> {
+    const normalized = pages.map((p) => ({
+      pageIndex: p.pageIndex,
+      rotateDegrees: p.rotateDegrees ?? 0,
+    }));
+    return this.worker.OrganizePages(pdfBytes, JSON.stringify({ pages: normalized }));
+  }
+
+  async validateCompliance(pdfBytes: Uint8Array): Promise<ValidateComplianceResult> {
+    return JSON.parse(await this.worker.ValidateCompliance(pdfBytes));
+  }
+
+  async applyPdfA2b(pdfBytes: Uint8Array, options: ApplyPdfA2bOptions = {}): Promise<ApplyPdfA2bResult> {
+    const raw = JSON.parse(await this.worker.ApplyPdfA2b(pdfBytes, JSON.stringify(options)));
+    return {
+      validation: raw.validation,
+      byteLength: raw.byteLength,
+      pdfBytes: base64ToBytes(raw.pdfBase64),
+    };
   }
 
   async stamp(pdfBytes: Uint8Array, options: StampOptions): Promise<Uint8Array> {

@@ -7,6 +7,7 @@
   <title>PdfX Studio — Private, in-browser PDF tools</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' font-family='system-ui,sans-serif' font-weight='700' font-size='26' fill='white'%3EPX%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./viewer/viewer.css" />
 </head>
 <body>
   <header class="topbar">
@@ -25,6 +26,7 @@
     <div class="top-actions">
       <button class="btn-ghost" id="btnUndo" disabled title="Undo last edit">↶ Undo</button>
       <button class="btn-ghost" id="btnRedo" disabled title="Redo">↷ Redo</button>
+      <button class="btn-ghost btn-code-toggle" id="btnToggleCodeDrawer" aria-expanded="false" aria-controls="codeDrawer" title="Show live C#, JS, and CLI code for the current tool">&lt;/&gt; View Code</button>
       <a class="btn-ghost" href="https://github.com/lnreddy-labs/pdfx-net" target="_blank" rel="noopener">GitHub</a>
     </div>
   </header>
@@ -37,6 +39,7 @@
         <button class="nav-btn" data-tab="optimize">Optimize (/ObjStm)</button>
         <button class="nav-btn" data-tab="vault">AES-256 Vault</button>
         <button class="nav-btn" data-tab="sign">Signatures &amp; DSS</button>
+        <button class="nav-btn" data-tab="compliance">Compliance (PDF/A &amp; UA)</button>
         <button class="nav-btn" data-tab="inspect">Inspect</button>
         <button class="nav-btn" data-tab="layout">Layout</button>
         <button class="nav-btn" data-tab="merge">Merge &amp; organize</button>
@@ -67,11 +70,16 @@
 
     <main class="main-grid">
       <section class="panel controls-panel">
+        <div class="controls-utility-bar">
+          <span class="utility-hint" id="controlsContextLabel">Live parameters synced to SDK snippets</span>
+          <button class="btn-code-inline" id="btnInlineCodeTrigger" type="button">&lt;/&gt; View Code</button>
+        </div>
+
         <!-- Redact & audit -->
         <div class="tab-pane active" id="tab-redact">
           <div class="pane-head">
             <h2>Redact &amp; audit</h2>
-            <p>Expose text hidden under black boxes, then perform glyph-level sub-run excision that preserves surrounding prose while scrubbing every surface.</p>
+            <p>Expose text hidden under black boxes right on the page, draw interactive region boxes, or perform glyph-level sub-run excision that preserves surrounding prose.</p>
           </div>
 
           <div class="block">
@@ -80,11 +88,29 @@
               <button class="btn-primary" id="btnAuditFakeRedactions">Scan current PDF</button>
               <button class="btn-secondary" id="btnLoadLeakInline">Load leak sample</button>
             </div>
+            <p class="hint">Detected leaks pulse directly on the PDF viewer with one-click <strong>Excise</strong>.</p>
             <div id="auditReportBox" class="output-card hidden"></div>
           </div>
 
           <div class="block">
-            <div class="block-head"><span class="step">2</span><h3>Glyph-level redaction &amp; surface scrubbing</h3></div>
+            <div class="block-head"><span class="step">2</span><h3>Interactive region redaction</h3></div>
+            <div class="actions-row">
+              <button class="btn-secondary btn-draw-toggle" id="btnToggleDrawBox" type="button" aria-pressed="false">
+                ▭ Draw Redaction Box
+              </button>
+              <span class="hint-inline" id="drawBoxHint">Drag on the PDF canvas to stage boxes</span>
+            </div>
+            <div id="stagedRegionsWrap" class="staged-regions-box hidden">
+              <div class="staged-regions-head">
+                <span>Staged Region Boxes <strong id="stagedRegionsCount">(0)</strong></span>
+                <button class="btn-ghost btn-xs" id="btnClearStagedRegions" type="button">Clear all</button>
+              </div>
+              <ul id="stagedRegionsList" class="staged-regions-list"></ul>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">3</span><h3>Glyph-level redaction &amp; surface scrubbing</h3></div>
             <div class="preset-checks">
               <label><input type="checkbox" class="pii-preset" value="\b\d{3}-\d{2}-\d{4}\b" checked /> US SSN</label>
               <label><input type="checkbox" class="pii-preset" value="[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}" checked /> Email addresses</label>
@@ -191,6 +217,43 @@
           </div>
         </div>
 
+        <!-- Compliance (PDF/A & UA) -->
+        <div class="tab-pane" id="tab-compliance">
+          <div class="pane-head">
+            <h2>Compliance (PDF/A-2b &amp; PDF/UA-1)</h2>
+            <p>Validate archival ISO 19005-2 (PDF/A-2b) and accessibility ISO 14289-1 (PDF/UA-1) rules locally, or apply an archival sRGB ICC + XMP profile in one click.</p>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">1</span><h3>Validate standards compliance</h3></div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnValidateCompliance">Validate PDF/A-2b &amp; PDF/UA-1</button>
+            </div>
+            <div id="complianceCards" class="compliance-cards">
+              <div class="output-card">Run validation to inspect PDF/A-2b (ISO 19005-2) and PDF/UA-1 (ISO 14289-1) compliance.</div>
+            </div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">2</span><h3>Apply PDF/A-2b Profile (sRGB ICC + XMP)</h3></div>
+            <p class="hint">Embeds an sRGB ICC v2 /OutputIntent, synchronizes /Info and XMP metadata, sets PDF 1.7, and writes a trailer /ID.</p>
+            <div class="form-grid">
+              <div>
+                <label class="field-label" for="complianceTitle">Document title (optional)</label>
+                <input type="text" id="complianceTitle" class="text-input" placeholder="e.g. Q4 Archival Report" />
+              </div>
+              <div>
+                <label class="field-label" for="complianceAuthor">Author (optional)</label>
+                <input type="text" id="complianceAuthor" class="text-input" placeholder="e.g. Compliance Team" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button class="btn-primary" id="btnApplyPdfA2b">Apply PDF/A-2b Profile (sRGB ICC + XMP)</button>
+            </div>
+            <div id="complianceActionOutput" class="output-card hidden"></div>
+          </div>
+        </div>
+
         <!-- Inspect -->
         <div class="tab-pane" id="tab-inspect">
           <div class="pane-head">
@@ -228,11 +291,18 @@
         <div class="tab-pane" id="tab-merge">
           <div class="pane-head">
             <h2>Merge &amp; organize</h2>
-            <p>Combine files without losing bookmarks, forms, layers or attachments. Reorder, extract and rotate pages.</p>
+            <p>Visually reorder, rotate, duplicate, or extract pages, or merge multiple files without losing bookmarks, forms, layers, or attachments.</p>
           </div>
 
           <div class="block">
-            <h3>Merge files</h3>
+            <div class="block-head"><span class="step">1</span><h3>Visual page organizer</h3></div>
+            <p class="hint">Drag cards to reorder, rotate per page, duplicate/delete, or check pages to extract. Click a thumbnail to jump to that page.</p>
+            <div id="thumbnailOrganizerContainer" class="organizer-host"></div>
+            <div id="organizeResultBox" class="output-card hidden"></div>
+          </div>
+
+          <div class="block">
+            <div class="block-head"><span class="step">2</span><h3>Lossless multi-file merge</h3></div>
             <input type="file" id="mergeFilesInput" accept="application/pdf,.pdf" multiple class="file-input" aria-label="PDF files to merge" />
             <div class="check-grid">
               <label><input type="checkbox" id="chkMergeBookmarks" checked /> Bookmarks</label>
@@ -247,27 +317,31 @@
           </div>
 
           <div class="block">
-            <h3>Pages</h3>
-            <div class="form-row">
-              <div>
-                <label class="field-label" for="extractRangeInput">Pages, in order (blank = all)</label>
-                <input type="text" id="extractRangeInput" class="text-input" placeholder="e.g. 3, 1-2" />
+            <details class="raw-details">
+              <summary>Advanced: text page range &amp; incremental rotate</summary>
+              <div class="advanced-pages-body">
+                <div class="form-row">
+                  <div>
+                    <label class="field-label" for="extractRangeInput">Pages, in order (blank = all)</label>
+                    <input type="text" id="extractRangeInput" class="text-input" placeholder="e.g. 3, 1-2" />
+                  </div>
+                  <div>
+                    <label class="field-label" for="rotateDeltaSelect">Rotate</label>
+                    <select id="rotateDeltaSelect" class="text-input">
+                      <option value="0">None</option>
+                      <option value="90">90° clockwise</option>
+                      <option value="180">180°</option>
+                      <option value="270">90° counter-clockwise</option>
+                    </select>
+                  </div>
+                </div>
+                <label class="inline-check"><input type="checkbox" id="chkRotateIncremental" checked /> Keep original bytes when rotating all pages</label>
+                <div class="actions-row">
+                  <button class="btn-secondary" id="btnExtractRotate">Apply range / rotate</button>
+                </div>
+                <div id="rotateResultBox" class="output-card hidden"></div>
               </div>
-              <div>
-                <label class="field-label" for="rotateDeltaSelect">Rotate</label>
-                <select id="rotateDeltaSelect" class="text-input">
-                  <option value="0">None</option>
-                  <option value="90">90° clockwise</option>
-                  <option value="180">180°</option>
-                  <option value="270">90° counter-clockwise</option>
-                </select>
-              </div>
-            </div>
-            <label class="inline-check"><input type="checkbox" id="chkRotateIncremental" checked /> Keep original bytes when rotating all pages</label>
-            <div class="actions-row">
-              <button class="btn-primary" id="btnExtractRotate">Apply</button>
-            </div>
-            <div id="rotateResultBox" class="output-card hidden"></div>
+            </details>
           </div>
         </div>
 
@@ -306,7 +380,7 @@
         <div class="tab-pane" id="tab-forms">
           <div class="pane-head">
             <h2>Forms</h2>
-            <p>Find form fields, fill them in, and optionally flatten them into the page.</p>
+            <p>Find form fields, click highlighted fields directly on the PDF page, fill them in, and optionally flatten them into static content.</p>
           </div>
           <div class="actions-row">
             <button class="btn-secondary" id="btnScanForms">Find fields</button>
@@ -375,10 +449,12 @@
 
       <section class="panel preview-panel">
         <div class="preview-header">
-          <span>Preview</span>
+          <span class="preview-title">Interactive Viewer</span>
           <span id="previewStats" class="muted">Nothing to show</span>
         </div>
+        <div id="viewerToolbar" class="viewer-toolbar-host"></div>
         <div class="preview-body" id="previewDropzone">
+          <div id="viewerContainer" class="viewer-stage-host"></div>
           <iframe id="pdfPreviewFrame" title="PDF preview"></iframe>
           <div id="previewEmpty" class="preview-empty">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
@@ -389,6 +465,29 @@
       </section>
     </main>
   </div>
+
+  <!-- Live SDK Code Drawer (C# / JS / CLI) -->
+  <div id="codeDrawerBackdrop" class="code-drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="codeDrawer" class="code-drawer" aria-hidden="true" aria-label="Live SDK code snippets">
+    <div class="code-drawer-header">
+      <div>
+        <h3 id="codeDrawerTitle">Live SDK Code</h3>
+        <div id="codeDrawerSubtitle" class="code-drawer-subtitle">Synced with your current workbench settings</div>
+      </div>
+      <button class="btn-ghost btn-icon" id="btnCloseCodeDrawer" type="button" aria-label="Close code drawer">✕</button>
+    </div>
+    <div class="code-drawer-bar">
+      <div class="code-lang-tabs" role="tablist" aria-label="SDK language">
+        <button class="code-lang-tab active" data-lang="csharp" role="tab" aria-selected="true" type="button">C# (PdfX.Core)</button>
+        <button class="code-lang-tab" data-lang="js" role="tab" aria-selected="false" type="button">JS (@pdfx/wasm)</button>
+        <button class="code-lang-tab" data-lang="cli" role="tab" aria-selected="false" type="button">CLI (pdfx)</button>
+      </div>
+      <button class="btn-secondary btn-xs" id="btnCopyCode" type="button">Copy</button>
+    </div>
+    <div class="code-drawer-body">
+      <pre class="code-drawer-pre"><code id="codeDrawerContent"></code></pre>
+    </div>
+  </aside>
 
   <script type="module" src="./app.js"></script>
 </body>

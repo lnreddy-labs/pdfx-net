@@ -21,8 +21,18 @@ public sealed class InspectPdfResponse
     public List<string> Layers { get; set; } = [];
     public List<string> Attachments { get; set; } = [];
     public List<PdfPageInfo> Pages { get; set; } = [];
-    public List<AcroFormFieldInfo> FormFields { get; set; } = [];
+    public List<AcroFormFieldDto> FormFields { get; set; } = [];
     public List<ObjectPreview> Objects { get; set; } = [];
+}
+
+public sealed class AcroFormFieldDto
+{
+    public string Name { get; set; } = "";
+    public string FieldType { get; set; } = "Tx";
+    public string Value { get; set; } = "";
+    public double[] Rect { get; set; } = [0, 0, 0, 0];
+    public int ObjectNumber { get; set; }
+    public int PageIndex { get; set; }
 }
 
 public sealed class ObjectPreview
@@ -203,6 +213,52 @@ public sealed class InspectSignaturesAndDssResponse
     public List<SignatureInspectionEntryDto> Signatures { get; set; } = [];
 }
 
+public sealed class ComplianceViolationDto
+{
+    public string RuleId { get; set; } = "";
+    public string Message { get; set; } = "";
+    public string Severity { get; set; } = "Error";
+    public int? ObjectNumber { get; set; }
+}
+
+public sealed class ComplianceReportDto
+{
+    public bool IsCompliant { get; set; }
+    public int ErrorCount { get; set; }
+    public int WarningCount { get; set; }
+    public List<ComplianceViolationDto> Violations { get; set; } = [];
+}
+
+public sealed class ValidateComplianceResponse
+{
+    public ComplianceReportDto PdfA2b { get; set; } = new();
+    public ComplianceReportDto PdfUa1 { get; set; } = new();
+}
+
+public sealed class ApplyPdfA2bRequest
+{
+    public string? Title { get; set; }
+    public string? Author { get; set; }
+}
+
+public sealed class ApplyPdfA2bResponse
+{
+    public ComplianceReportDto Validation { get; set; } = new();
+    public int ByteLength { get; set; }
+    public string PdfBase64 { get; set; } = "";
+}
+
+public sealed class OrganizePageItem
+{
+    public int PageIndex { get; set; }
+    public int RotateDegrees { get; set; }
+}
+
+public sealed class OrganizePagesRequest
+{
+    public List<OrganizePageItem> Pages { get; set; } = [];
+}
+
 [JsonSourceGenerationOptions(
     PropertyNameCaseInsensitive = true,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
@@ -214,6 +270,7 @@ public sealed class InspectSignaturesAndDssResponse
 [JsonSerializable(typeof(FontAuditEntry))]
 [JsonSerializable(typeof(PdfPageInfo))]
 [JsonSerializable(typeof(AcroFormFieldInfo))]
+[JsonSerializable(typeof(AcroFormFieldDto))]
 [JsonSerializable(typeof(StampRequest))]
 [JsonSerializable(typeof(SaveResultResponse))]
 [JsonSerializable(typeof(RedactRequest))]
@@ -235,6 +292,13 @@ public sealed class InspectSignaturesAndDssResponse
 [JsonSerializable(typeof(DssSummaryDto))]
 [JsonSerializable(typeof(SignatureInspectionEntryDto))]
 [JsonSerializable(typeof(InspectSignaturesAndDssResponse))]
+[JsonSerializable(typeof(ComplianceViolationDto))]
+[JsonSerializable(typeof(ComplianceReportDto))]
+[JsonSerializable(typeof(ValidateComplianceResponse))]
+[JsonSerializable(typeof(ApplyPdfA2bRequest))]
+[JsonSerializable(typeof(ApplyPdfA2bResponse))]
+[JsonSerializable(typeof(OrganizePageItem))]
+[JsonSerializable(typeof(OrganizePagesRequest))]
 public sealed partial class PdfXWorkerJsonContext : JsonSerializerContext
 {
 }

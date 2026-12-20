@@ -164,13 +164,24 @@ function parsePdfSimple(bytes) {
 
   // Pages
   const pages = [];
+  const pageObjToIndex = new Map();
+  const annotObjToPageIndex = new Map();
   for (const [id, obj] of objects.entries()) {
     if (/\/Type\s*\/Page\b/.test(obj.body) && !/\/Type\s*\/Pages\b/.test(obj.body)) {
       const mb = obj.body.match(/\/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/);
       const rot = obj.body.match(/\/Rotate\s+(-?\d+)/);
       const contRef = obj.body.match(/\/Contents\s+(\d+)\s+\d+\s+R/);
+      const pageIndex = pages.length;
+      pageObjToIndex.set(id, pageIndex);
+      const annotsM = obj.body.match(/\/Annots\s*\[([^\]]*)\]/);
+      if (annotsM) {
+        for (const am of annotsM[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
+          const aid = parseInt(am[1], 10);
+          if (!annotObjToPageIndex.has(aid)) annotObjToPageIndex.set(aid, pageIndex);
+        }
+      }
       pages.push({
-        pageIndex: pages.length,
+        pageIndex,
         objectNumber: id,
         width: mb ? parseFloat(mb[3]) - parseFloat(mb[1]) : 595.28,
         height: mb ? parseFloat(mb[4]) - parseFloat(mb[2]) : 841.89,
@@ -212,12 +223,22 @@ function parsePdfSimple(bytes) {
       const v = obj.body.match(/\/V\s*\(([^)]*)\)/) || obj.body.match(/\/V\s*\/(\w+)/);
       const rect = obj.body.match(/\/Rect\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/);
       if (t) {
+        let pageIndex = 0;
+        if (annotObjToPageIndex.has(id)) {
+          pageIndex = annotObjToPageIndex.get(id);
+        } else {
+          const pRefM = obj.body.match(/\/P\s+(\d+)\s+\d+\s+R/);
+          if (pRefM && pageObjToIndex.has(parseInt(pRefM[1], 10))) {
+            pageIndex = pageObjToIndex.get(parseInt(pRefM[1], 10));
+          }
+        }
         formFields.push({
           name: unescapePdfStr(t[1]),
           fieldType: ft ? ft[1] : "Tx",
           value: v ? unescapePdfStr(v[1]) : "",
           rect: rect ? [parseFloat(rect[1]), parseFloat(rect[2]), parseFloat(rect[3]), parseFloat(rect[4])] : [72, 680, 290, 702],
           objectNumber: id,
+          pageIndex,
         });
       }
     }
@@ -237,6 +258,7 @@ function parsePdfSimple(bytes) {
 
   return {
     version, startXref, maxId,
+    trailer: lastTrailer,
     rootId: rootMatch ? parseInt(rootMatch[1], 10) : 1,
     infoId: infoMatch ? parseInt(infoMatch[1], 10) : null,
     objects, metadata, security,
@@ -246,7 +268,14 @@ function parsePdfSimple(bytes) {
 }
 
 function buildPdfFromPages(pageDefs, metadata = {}, extras = {}) {
-  const { bookmarks = [], layers = [], attachments = [], extraObjects = [] } = extras;
+  const {
+    bookmarks = [],
+    layers = [],
+    attachments = [],
+    extraObjects = [],
+    catalogExtraBuilder = null,
+    trailerExtra = "",
+  } = extras;
   const chunks = [];
   let offset = 0;
   const pushStr = (s) => { const b = encoder.encode(s); chunks.push(b); offset += b.length; };
@@ -335,6 +364,11 @@ function buildPdfFromPages(pageDefs, metadata = {}, extras = {}) {
 
   for (const extra of extraObjects) extra.assignedId = alloc(extra.body);
 
+  if (typeof catalogExtraBuilder === "function") {
+    const builtExtra = catalogExtraBuilder(alloc);
+    if (builtExtra) catalogExtras += ` ${builtExtra.trim()}`;
+  }
+
   objs.push({
     id: pagesId,
     body: `<< /Type /Pages /Kids [${pageIds.map(id => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`,
@@ -350,8 +384,11 @@ function buildPdfFromPages(pageDefs, metadata = {}, extras = {}) {
   if (metadata.title) metaParts.push(`/Title (${escapePdfStr(metadata.title)})`);
   if (metadata.author) metaParts.push(`/Author (${escapePdfStr(metadata.author)})`);
   if (metadata.subject) metaParts.push(`/Subject (${escapePdfStr(metadata.subject)})`);
+  if (metadata.keywords) metaParts.push(`/Keywords (${escapePdfStr(metadata.keywords)})`);
   if (metadata.creator) metaParts.push(`/Creator (${escapePdfStr(metadata.creator)})`);
   if (metadata.producer) metaParts.push(`/Producer (${escapePdfStr(metadata.producer)})`);
+  if (metadata.creationDate) metaParts.push(`/CreationDate (${escapePdfStr(metadata.creationDate)})`);
+  if (metadata.modDate) metaParts.push(`/ModDate (${escapePdfStr(metadata.modDate)})`);
   if (metaParts.length) {
     const infoId = alloc(`<< ${metaParts.join(" ")} >>`);
     infoEntry = `/Info ${infoId} 0 R`;
@@ -372,7 +409,8 @@ function buildPdfFromPages(pageDefs, metadata = {}, extras = {}) {
     else pushStr("0000000000 65535 f \n");
   }
 
-  pushStr(`trailer\n<< /Size ${maxId + 1} /Root ${catalogId} 0 R ${infoEntry} >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+  const trailerExtraPart = trailerExtra ? ` ${trailerExtra.trim()}` : "";
+  pushStr(`trailer\n<< /Size ${maxId + 1} /Root ${catalogId} 0 R ${infoEntry}${trailerExtraPart} >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
 
   const totalLen = chunks.reduce((s, c) => s + c.length, 0);
   const out = new Uint8Array(totalLen);
@@ -476,7 +514,7 @@ function extractPageDefs(bytes) {
   const parsed = parsePdfSimple(bytes);
   const defs = parsed.pages.map((p, idx) => {
     const contentObj = p.contentObjId ? parsed.objects.get(p.contentObjId) : null;
-    const widgets = idx === 0 ? parsed.formFields : [];
+    const widgets = parsed.formFields.filter(wf => (wf.pageIndex ?? 0) === idx);
     return {
       width: p.width,
       height: p.height,
@@ -695,47 +733,119 @@ function stampPdfDetailed(bytes, opts) {
   return { usedIncrementalSave: false, preservedOriginalBytes: 0, appendedBytes: pdfBytes.length, pdfBytes };
 }
 
-function redactPdf(bytes, opts) {
+function organizePagesFallback(bytes, pages) {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error("OrganizePages requires at least one page entry.");
+  }
+  const { defs, parsed } = extractPageDefs(bytes);
+  const organized = pages.map((item) => {
+    const idx = item.pageIndex;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= defs.length) {
+      throw new RangeError(`PageIndex ${idx} is out of range [0..${defs.length - 1}].`);
+    }
+    const src = defs[idx];
+    const delta = Number(item.rotateDegrees || 0);
+    const nextRot = (((src.rotation || 0) + delta) % 360 + 360) % 360;
+    return {
+      ...src,
+      rotation: nextRot,
+      widgets: (src.widgets || []).map(w => ({ ...w })),
+    };
+  });
+  return buildPdfFromPages(organized, parsed.metadata, {
+    layers: parsed.layers,
+    attachments: parsed.attachments.map(a => ({ name: a })),
+  });
+}
+
+function redactPdf(bytes, opts = {}) {
   const { defs, parsed } = extractPageDefs(bytes);
   const regexes = (opts.patterns || []).filter(Boolean).map(p => new RegExp(p, "gi"));
   const label = opts.replacementLabel || "[REDACTED]";
   let textRunsRemoved = 0;
   let subRunsSplit = 0;
+  let regionsExcised = 0;
   let annotationsScrubbed = 0;
   let formFieldsScrubbed = 0;
   let outlinesScrubbed = 0;
   let redactAnnotationsApplied = 0;
   const matchedSamples = [];
 
+  const regionsByPage = new Map();
+  for (const r of (opts.regions || [])) {
+    if (!r || !(r.width > 0) || !(r.height > 0)) continue;
+    const pIdx = Number(r.pageIndex ?? 0);
+    if (!regionsByPage.has(pIdx)) regionsByPage.set(pIdx, []);
+    regionsByPage.get(pIdx).push({
+      pageIndex: pIdx,
+      x: Number(r.x || 0),
+      y: Number(r.y || 0),
+      width: Number(r.width || 0),
+      height: Number(r.height || 0),
+    });
+  }
+
   const matchesAny = (text) => regexes.some(rx => { rx.lastIndex = 0; return rx.test(text); });
 
-  const redactedPages = defs.map((p) => {
+  const redactedPages = defs.map((p, pageIdx) => {
     let tx = 0, ty = 0, fontSize = 11;
     const blackouts = [];
+    const pageRegions = regionsByPage.get(pageIdx) || [];
     const lines = p.contentStr.split(/\r?\n/);
     const outLines = [];
 
     for (const line of lines) {
+      if (/\bBT\b/.test(line)) { tx = 0; ty = 0; }
       const tfM = line.match(/\/F\d+\s+([\d.]+)\s+Tf/);
       if (tfM) fontSize = parseFloat(tfM[1]) || 11;
       const tdM = line.match(/([\d.-]+)\s+([\d.-]+)\s+Td/);
       if (tdM) { tx += parseFloat(tdM[1]); ty += parseFloat(tdM[2]); }
       const tmM = line.match(/[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+([\d.-]+)\s+([\d.-]+)\s+Tm/);
       if (tmM) { tx = parseFloat(tmM[1]); ty = parseFloat(tmM[2]); }
-      if (/\bBT\b/.test(line)) { tx = 0; ty = 0; }
 
       const tjM = line.match(/\(([^)]*)\)\s*Tj/);
       if (tjM) {
         const rawText = unescapePdfStr(tjM[1]);
         const spans = [];
+        let matchedByRegex = false;
         for (const rx of regexes) {
           rx.lastIndex = 0;
           let m;
           while ((m = rx.exec(rawText)) !== null) {
             if (m[0].length === 0) break;
+            matchedByRegex = true;
             spans.push([m.index, m.index + m[0].length]);
           }
         }
+
+        // Check geometric overlap against staged redaction regions on this page
+        let matchedByRegion = false;
+        if (pageRegions.length > 0 && rawText.length > 0) {
+          const textBottom = ty - fontSize * 0.25;
+          const textTop = ty + fontSize;
+          for (const r of pageRegions) {
+            if (textTop <= r.y || textBottom >= r.y + r.height) continue;
+            let cx = tx;
+            let spanStart = -1;
+            for (let ci = 0; ci < rawText.length; ci++) {
+              const cw = measureText(rawText[ci], fontSize);
+              const overlapsX = cx < r.x + r.width && cx + cw > r.x;
+              if (overlapsX) {
+                if (spanStart < 0) spanStart = ci;
+              } else if (spanStart >= 0) {
+                spans.push([spanStart, ci]);
+                matchedByRegion = true;
+                spanStart = -1;
+              }
+              cx += cw;
+            }
+            if (spanStart >= 0) {
+              spans.push([spanStart, rawText.length]);
+              matchedByRegion = true;
+            }
+          }
+        }
+
         if (spans.length > 0) {
           spans.sort((a, b) => a[0] - b[0]);
           const merged = [spans[0]];
@@ -753,22 +863,34 @@ function redactPdf(bytes, opts) {
           let cursor = 0;
           for (const [s, e] of merged) {
             const matched = rawText.slice(s, e);
-            if (matchedSamples.length < 25) matchedSamples.push(matched);
+            if (matched.trim() && matchedSamples.length < 25) matchedSamples.push(matched.trim());
             const prefix = rawText.slice(cursor, s);
-            const prefixW = measureText(rawText.slice(0, s), fontSize);
-            const matchW = Math.max(18, measureText(matched, fontSize));
-            if (opts.drawBlackoutBar !== false) {
+            if (matchedByRegex && opts.drawBlackoutBar !== false) {
+              const prefixW = measureText(rawText.slice(0, s), fontSize);
+              const matchW = Math.max(18, measureText(matched, fontSize));
               blackouts.push(`q 0 0 0 rg ${f(tx + prefixW - 1)} ${f(ty - 2)} ${f(matchW + 2)} ${f(fontSize + 4)} re f Q`);
             }
-            rebuilt += prefix + (isPartial ? " ".repeat(Math.max(2, Math.round(matched.length * 0.6))) : label);
+            const replacement = isPartial
+              ? " ".repeat(Math.max(2, Math.round(matched.length * 0.6)))
+              : (matchedByRegion && !matchedByRegex ? "" : label);
+            rebuilt += prefix + replacement;
             cursor = e;
           }
           rebuilt += rawText.slice(cursor);
-          outLines.push(line.replace(/\(([^)]*)\)\s*Tj/, `(${escapePdfStr(rebuilt)}) Tj`));
+          if (rebuilt.trim().length > 0) {
+            outLines.push(line.replace(/\(([^)]*)\)\s*Tj/, `(${escapePdfStr(rebuilt)}) Tj`));
+          }
           continue;
         }
       }
       outLines.push(line);
+    }
+
+    for (const r of pageRegions) {
+      regionsExcised++;
+      if (opts.drawBlackoutBar !== false) {
+        blackouts.push(`q 0 0 0 rg ${f(r.x)} ${f(r.y)} ${f(r.width)} ${f(r.height)} re f Q`);
+      }
     }
 
     const nextWidgets = (p.widgets || []).map(w => {
@@ -810,7 +932,7 @@ function redactPdf(bytes, opts) {
     pagesScanned: defs.length,
     textRunsRemoved,
     subRunsSplit,
-    regionsExcised: (opts.regions || []).length,
+    regionsExcised,
     annotationsScrubbed,
     formFieldsScrubbed,
     outlinesScrubbed,
@@ -1346,6 +1468,313 @@ async function generateSignedDssSample() {
   return encoder.encode(raw);
 }
 
+function escapeXml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function summarizeComplianceReport(violations) {
+  let errorCount = 0;
+  let warningCount = 0;
+  for (const v of violations) {
+    if (v.severity === "Warning") warningCount++;
+    else errorCount++;
+  }
+  return {
+    isCompliant: errorCount === 0,
+    errorCount,
+    warningCount,
+    violations,
+  };
+}
+
+function validateComplianceFallback(bytes) {
+  const parsed = parsePdfSimple(bytes);
+  const catalogObj = parsed.objects.get(parsed.rootId);
+  const catalogBody = catalogObj ? catalogObj.body : "";
+
+  const pdfA2bViolations = [];
+  const pdfUa1Violations = [];
+
+  // --- PDF/A-2b Checks ---
+  if (parsed.security.isEncrypted) {
+    pdfA2bViolations.push({
+      ruleId: "PDFA-2B-6.1.12",
+      message: "Encryption dictionary (/Encrypt) is prohibited in PDF/A-2b.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  const idMatch = parsed.trailer.match(/\/ID\s*\[\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\]/);
+  if (!idMatch || idMatch[1].length === 0 || idMatch[1].length !== idMatch[2].length) {
+    pdfA2bViolations.push({
+      ruleId: "PDFA-2B-6.1.3",
+      message: "Trailer must contain a file /ID array of two identical-length non-empty byte strings.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  // OutputIntents check
+  let hasOutputIntent = false;
+  const oiRefM = catalogBody.match(/\/OutputIntents\s*\[\s*(\d+)\s+\d+\s+R/);
+  if (oiRefM && parsed.objects.has(parseInt(oiRefM[1], 10))) {
+    const oiBody = parsed.objects.get(parseInt(oiRefM[1], 10)).body;
+    hasOutputIntent = /\/S\s*\/GTS_PDFA1\b/.test(oiBody) && /\/DestOutputProfile\s+\d+\s+\d+\s+R/.test(oiBody);
+  } else if (/\/OutputIntents\s*\[/.test(catalogBody) && /\/S\s*\/GTS_PDFA1\b/.test(catalogBody)) {
+    hasOutputIntent = true;
+  }
+  if (!hasOutputIntent) {
+    pdfA2bViolations.push({
+      ruleId: "PDFA-2B-6.2.4",
+      message: "Catalog is missing /OutputIntents with a /GTS_PDFA1 output intent.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  // XMP Metadata check (shared by PDF/A-2b and PDF/UA-1)
+  const metaRefM = catalogBody.match(/\/Metadata\s+(\d+)\s+\d+\s+R/);
+  const metaObjId = metaRefM ? parseInt(metaRefM[1], 10) : null;
+  const metaObj = metaObjId && parsed.objects.has(metaObjId) ? parsed.objects.get(metaObjId) : null;
+  if (!metaObj) {
+    pdfA2bViolations.push({
+      ruleId: "PDFA-2B-6.6.2",
+      message: "Catalog is missing required XMP /Metadata stream.",
+      severity: "Error",
+      objectNumber: null,
+    });
+    pdfUa1Violations.push({
+      ruleId: "PDFUA-7.1-3",
+      message: "Catalog is missing required XMP /Metadata stream with pdfuaid:part=1 and dc:title.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  } else {
+    const metaXml = getStreamText(metaObj.body);
+    if (/\/Filter\b/.test(metaObj.body)) {
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.6.2",
+        message: "Catalog /Metadata XMP stream must not be compressed (/Filter is prohibited on metadata streams).",
+        severity: "Error",
+        objectNumber: metaObjId,
+      });
+    }
+    const partM = metaXml.match(/<pdfaid:part>\s*([^<]+)\s*<\/pdfaid:part>/);
+    const confM = metaXml.match(/<pdfaid:conformance>\s*([^<]+)\s*<\/pdfaid:conformance>/);
+    if (!partM || partM[1].trim() !== "2") {
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.6.4",
+        message: `XMP pdfaid:part must be '2' (found '${partM ? partM[1].trim() : "missing"}').`,
+        severity: "Error",
+        objectNumber: metaObjId,
+      });
+    }
+    if (!confM || confM[1].trim() !== "B") {
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.6.4",
+        message: `XMP pdfaid:conformance must be 'B' for PDF/A-2b (found '${confM ? confM[1].trim() : "missing"}').`,
+        severity: "Error",
+        objectNumber: metaObjId,
+      });
+    }
+
+    const uaPartM = metaXml.match(/<pdfuaid:part>\s*([^<]+)\s*<\/pdfuaid:part>/);
+    if (!uaPartM || uaPartM[1].trim() !== "1") {
+      pdfUa1Violations.push({
+        ruleId: "PDFUA-7.1-3",
+        message: `XMP pdfuaid:part must be '1' (found '${uaPartM ? uaPartM[1].trim() : "missing"}').`,
+        severity: "Error",
+        objectNumber: metaObjId,
+      });
+    }
+    const dcTitleM = metaXml.match(/<dc:title>[\s\S]*?<rdf:li[^>]*>([^<]+)<\/rdf:li>/);
+    if (!dcTitleM || !dcTitleM[1].trim()) {
+      pdfUa1Violations.push({
+        ruleId: "PDFUA-7.1-3",
+        message: "XMP metadata must contain a non-empty dc:title.",
+        severity: "Error",
+        objectNumber: metaObjId,
+      });
+    }
+  }
+
+  // Non-embedded fonts check
+  for (const font of parsed.fonts) {
+    if (!font.isEmbedded) {
+      const pageList = font.pages && font.pages.length ? font.pages.join(", ") : "?";
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.2.11.4",
+        message: `Font '${font.baseFont}' (${font.subtype}, pages ${pageList}) is not embedded. All fonts must be embedded in PDF/A-2b.`,
+        severity: "Error",
+        objectNumber: null,
+      });
+    }
+  }
+
+  // Forbidden actions & LZW filters
+  for (const [id, obj] of parsed.objects.entries()) {
+    if (/\/S\s*\/(JavaScript|Launch|Sound|Movie)\b/.test(obj.body) || /\/JS\s/.test(obj.body)) {
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.5.1",
+        message: "Prohibited action or JavaScript entry found.",
+        severity: "Error",
+        objectNumber: id,
+      });
+    }
+    if (/\/Filter\s*\/(LZWDecode|LZW)\b/.test(obj.body)) {
+      pdfA2bViolations.push({
+        ruleId: "PDFA-2B-6.1.10",
+        message: "LZWDecode stream compression is prohibited in PDF/A-2b.",
+        severity: "Error",
+        objectNumber: id,
+      });
+    }
+  }
+
+  // --- PDF/UA-1 Checks ---
+  const markInfoRefM = catalogBody.match(/\/MarkInfo\s+(\d+)\s+\d+\s+R/);
+  const markInfoBody = markInfoRefM && parsed.objects.has(parseInt(markInfoRefM[1], 10))
+    ? parsed.objects.get(parseInt(markInfoRefM[1], 10)).body
+    : catalogBody;
+  if (!/\/MarkInfo\b/.test(catalogBody) || !/\/Marked\s+true\b/.test(markInfoBody)) {
+    pdfUa1Violations.push({
+      ruleId: "PDFUA-7.1-1",
+      message: "Catalog is missing required /MarkInfo dictionary with /Marked true.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  const stRefM = catalogBody.match(/\/StructTreeRoot\s+(\d+)\s+\d+\s+R/);
+  if (!stRefM || !parsed.objects.has(parseInt(stRefM[1], 10))) {
+    pdfUa1Violations.push({
+      ruleId: "PDFUA-7.1-2",
+      message: "Catalog is missing required /StructTreeRoot dictionary.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  const vpRefM = catalogBody.match(/\/ViewerPreferences\s+(\d+)\s+\d+\s+R/);
+  const vpBody = vpRefM && parsed.objects.has(parseInt(vpRefM[1], 10))
+    ? parsed.objects.get(parseInt(vpRefM[1], 10)).body
+    : catalogBody;
+  if (!/\/ViewerPreferences\b/.test(catalogBody) || !/\/DisplayDocTitle\s+true\b/.test(vpBody)) {
+    pdfUa1Violations.push({
+      ruleId: "PDFUA-7.1-4",
+      message: "Catalog /ViewerPreferences must exist and set /DisplayDocTitle true.",
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  const langM = catalogBody.match(/\/Lang\s*\(([^)]+)\)/);
+  if (!langM || !/^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{1,8})*$/.test(langM[1].trim())) {
+    pdfUa1Violations.push({
+      ruleId: "PDFUA-7.2-1",
+      message: `Catalog /Lang must be a non-empty valid BCP-47 language tag (found '${langM ? langM[1].trim() : "missing"}').`,
+      severity: "Error",
+      objectNumber: null,
+    });
+  }
+
+  for (const p of parsed.pages) {
+    const pObj = parsed.objects.get(p.objectNumber);
+    if (!pObj || !/\/Tabs\s*\/S\b/.test(pObj.body)) {
+      pdfUa1Violations.push({
+        ruleId: "PDFUA-7.5-1",
+        message: `Page ${p.pageIndex + 1} must set /Tabs /S for structure tab order (found 'missing').`,
+        severity: "Error",
+        objectNumber: p.objectNumber,
+      });
+    }
+  }
+
+  return {
+    pdfA2b: summarizeComplianceReport(pdfA2bViolations),
+    pdfUa1: summarizeComplianceReport(pdfUa1Violations),
+  };
+}
+
+async function applyPdfA2bFallback(bytes, options = {}) {
+  const { defs, parsed } = extractPageDefs(bytes);
+  const title = (options.title && options.title.trim()) || parsed.metadata.title || "PDF/A-2b Document";
+  const author = (options.author && options.author.trim()) || parsed.metadata.author || "PdfX Studio";
+  const creator = parsed.metadata.creator || "PdfX";
+  const producer = parsed.metadata.producer || "PdfX Engine 0.9";
+
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const isoDate = `${now.getUTCFullYear()}-${pad2(now.getUTCMonth() + 1)}-${pad2(now.getUTCDate())}T${pad2(now.getUTCHours())}:${pad2(now.getUTCMinutes())}:${pad2(now.getUTCSeconds())}Z`;
+  const pdfDate = `D:${now.getUTCFullYear()}${pad2(now.getUTCMonth() + 1)}${pad2(now.getUTCDate())}${pad2(now.getUTCHours())}${pad2(now.getUTCMinutes())}${pad2(now.getUTCSeconds())}Z`;
+
+  const xmp = [
+    '<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+    '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+    '    <rdf:Description rdf:about=""',
+    '      xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"',
+    '      xmlns:dc="http://purl.org/dc/elements/1.1/"',
+    '      xmlns:xmp="http://ns.adobe.com/xap/1.0/"',
+    '      xmlns:pdf="http://ns.adobe.com/pdf/1.3/">',
+    '      <pdfaid:part>2</pdfaid:part>',
+    '      <pdfaid:conformance>B</pdfaid:conformance>',
+    `      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">${escapeXml(title)}</rdf:li></rdf:Alt></dc:title>`,
+    `      <dc:creator><rdf:Seq><rdf:li>${escapeXml(author)}</rdf:li></rdf:Seq></dc:creator>`,
+    `      <pdf:Producer>${escapeXml(producer)}</pdf:Producer>`,
+    `      <xmp:CreatorTool>${escapeXml(creator)}</xmp:CreatorTool>`,
+    `      <xmp:CreateDate>${isoDate}</xmp:CreateDate>`,
+    `      <xmp:ModifyDate>${isoDate}</xmp:ModifyDate>`,
+    `      <xmp:MetadataDate>${isoDate}</xmp:MetadataDate>`,
+    '    </rdf:Description>',
+    '  </rdf:RDF>',
+    '</x:xmpmeta>',
+    '<?xpacket end="w"?>',
+  ].join("\n");
+
+  const xmpBytesLen = encoder.encode(xmp).length;
+  const iccPayload = "sRGB-IEC61966-2.1-ICC-PREVIEW-PROFILE";
+  const fileIdHex = (await sha256Hex(`${title}|${author}|${isoDate}|${defs.length}`)).slice(0, 32).toUpperCase();
+
+  const pdfBytes = buildPdfFromPages(
+    defs,
+    {
+      ...parsed.metadata,
+      title,
+      author,
+      creator,
+      producer,
+      creationDate: pdfDate,
+      modDate: pdfDate,
+    },
+    {
+      layers: parsed.layers,
+      catalogExtraBuilder: (alloc) => {
+        const metaId = alloc(`<< /Type /Metadata /Subtype /XML /Length ${xmpBytesLen} >>\nstream\n${xmp}\nendstream`);
+        const iccId = alloc(`<< /N 3 /Length ${iccPayload.length} >>\nstream\n${iccPayload}\nendstream`);
+        const intentId = alloc(
+          `<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /OutputCondition (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile ${iccId} 0 R >>`
+        );
+        return `/Metadata ${metaId} 0 R /OutputIntents [${intentId} 0 R]`;
+      },
+      trailerExtra: `/ID [<${fileIdHex}> <${fileIdHex}>]`,
+    }
+  );
+
+  const validation = validateComplianceFallback(pdfBytes).pdfA2b;
+  return {
+    validation,
+    byteLength: pdfBytes.length,
+    pdfBytes,
+  };
+}
+
 self.onmessage = async (ev) => {
   const { id, op, payload } = ev.data;
   const t0 = performance.now();
@@ -1360,6 +1789,9 @@ self.onmessage = async (ev) => {
       case "generateSignedDssSample": result = await generateSignedDssSample(); break;
       case "merge": result = mergePdfs(payload.files, payload.options); break;
       case "extractAndRotate": result = extractAndRotatePages(payload.pdfBytes, payload.indices, payload.rotateDegrees, payload.incremental); break;
+      case "organizePages": result = organizePagesFallback(payload.pdfBytes, payload.pages); break;
+      case "validateCompliance": result = validateComplianceFallback(payload.pdfBytes); break;
+      case "applyPdfA2b": result = await applyPdfA2bFallback(payload.pdfBytes, payload.options); break;
       case "stampDetailed": result = stampPdfDetailed(payload.pdfBytes, payload.options); break;
       case "redact": result = redactPdf(payload.pdfBytes, payload.options); break;
       case "optimizePdf": result = optimizePdfFallback(payload.pdfBytes, payload.useObjectStreams, payload.useXRefStream); break;

@@ -39,7 +39,7 @@ public static partial class PdfXExports
             Layers = doc.ListLayerNames(),
             Attachments = doc.ListAttachmentNames(),
             Pages = doc.GetPagesInfo(),
-            FormFields = PdfAcroForm.ListFields(doc)
+            FormFields = MapFormFieldsWithPageIndex(doc, PdfAcroForm.ListFields(doc))
         };
 
         foreach (var kv in doc.Objects.OrderBy(k => k.Key).Take(120))
@@ -110,6 +110,89 @@ public static partial class PdfXExports
         if (req.RotateDegrees != 0)
             PdfPageOperations.RotatePages(extracted, req.RotateDegrees);
         return extracted.ToArray();
+    }
+
+    [JSExport]
+    public static byte[] OrganizePages(byte[] pdfBytes, string requestJson)
+    {
+        var req = string.IsNullOrWhiteSpace(requestJson)
+            ? new OrganizePagesRequest()
+            : JsonSerializer.Deserialize(requestJson, PdfXWorkerJsonContext.Default.OrganizePagesRequest)
+              ?? new OrganizePagesRequest();
+
+        if (req.Pages is null || req.Pages.Count == 0)
+            throw new ArgumentException("OrganizePages requires at least one page entry.", nameof(requestJson));
+
+        using var src = PdfDocument.Open(pdfBytes);
+        int srcCount = src.PageCount;
+        var indices = new List<int>(req.Pages.Count);
+        foreach (var item in req.Pages)
+        {
+            if (item.PageIndex < 0 || item.PageIndex >= srcCount)
+                throw new ArgumentOutOfRangeException(nameof(requestJson), $"PageIndex {item.PageIndex} is out of range [0..{srcCount - 1}].");
+            indices.Add(item.PageIndex);
+        }
+
+        using var result = PdfPageOperations.ExtractPages(src, indices);
+        var outPageRefs = result.GetPageRefs();
+        for (int i = 0; i < req.Pages.Count && i < outPageRefs.Count; i++)
+        {
+            int delta = req.Pages[i].RotateDegrees;
+            if (delta != 0 && result.Resolve(outPageRefs[i]) is PdfDictionary pageDict)
+            {
+                int current = (int)(pageDict.GetInt("Rotate") ?? 0);
+                int next = ((current + delta) % 360 + 360) % 360;
+                pageDict.SetInt("Rotate", next);
+                result.MarkDirty(outPageRefs[i]);
+            }
+        }
+
+        return result.ToArray();
+    }
+
+    [JSExport]
+    public static string ValidateCompliance(byte[] pdfBytes)
+    {
+        using var doc = PdfDocument.Open(pdfBytes);
+        var pdfA2b = PdfA2bValidator.Validate(doc);
+        var pdfUa1 = PdfUa1Validator.Validate(doc);
+
+        var resp = new ValidateComplianceResponse
+        {
+            PdfA2b = ToComplianceReportDto(pdfA2b),
+            PdfUa1 = ToComplianceReportDto(pdfUa1)
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.ValidateComplianceResponse);
+    }
+
+    [JSExport]
+    public static string ApplyPdfA2b(byte[] pdfBytes, string optionsJson)
+    {
+        var req = string.IsNullOrWhiteSpace(optionsJson)
+            ? new ApplyPdfA2bRequest()
+            : JsonSerializer.Deserialize(optionsJson, PdfXWorkerJsonContext.Default.ApplyPdfA2bRequest)
+              ?? new ApplyPdfA2bRequest();
+
+        using var doc = PdfDocument.Open(pdfBytes);
+        var opts = new PdfA2bOptions
+        {
+            Title = string.IsNullOrWhiteSpace(req.Title) ? null : req.Title,
+            Author = string.IsNullOrWhiteSpace(req.Author) ? null : req.Author
+        };
+
+        PdfA2bProfile.Apply(doc, opts);
+        byte[] outputBytes = doc.ToArray();
+
+        using var reopened = PdfDocument.Open(outputBytes);
+        var validation = PdfA2bValidator.Validate(reopened);
+
+        var resp = new ApplyPdfA2bResponse
+        {
+            Validation = ToComplianceReportDto(validation),
+            ByteLength = outputBytes.Length,
+            PdfBase64 = Convert.ToBase64String(outputBytes)
+        };
+        return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.ApplyPdfA2bResponse);
     }
 
     [JSExport]
@@ -410,6 +493,115 @@ public static partial class PdfXExports
             PdfBase64 = Convert.ToBase64String(unlockedBytes)
         };
         return JsonSerializer.Serialize(resp, PdfXWorkerJsonContext.Default.SecurityTransformResponse);
+    }
+
+    private static ComplianceReportDto ToComplianceReportDto(PdfA2bValidationResult result)
+    {
+        var violations = new List<ComplianceViolationDto>(result.Violations.Count);
+        int errors = 0;
+        int warnings = 0;
+        foreach (var v in result.Violations)
+        {
+            bool isWarning = v.Severity == PdfA2bSeverity.Warning;
+            if (isWarning) warnings++;
+            else errors++;
+            violations.Add(new ComplianceViolationDto
+            {
+                RuleId = v.RuleId,
+                Message = v.Message,
+                Severity = isWarning ? "Warning" : "Error",
+                ObjectNumber = v.ObjectNumber
+            });
+        }
+        return new ComplianceReportDto
+        {
+            IsCompliant = result.IsCompliant,
+            ErrorCount = errors,
+            WarningCount = warnings,
+            Violations = violations
+        };
+    }
+
+    private static ComplianceReportDto ToComplianceReportDto(PdfUa1ValidationResult result)
+    {
+        var violations = new List<ComplianceViolationDto>(result.Violations.Count);
+        int errors = 0;
+        int warnings = 0;
+        foreach (var v in result.Violations)
+        {
+            bool isWarning = v.Severity == PdfUa1Severity.Warning;
+            if (isWarning) warnings++;
+            else errors++;
+            violations.Add(new ComplianceViolationDto
+            {
+                RuleId = v.RuleId,
+                Message = v.Message,
+                Severity = isWarning ? "Warning" : "Error",
+                ObjectNumber = v.ObjectNumber
+            });
+        }
+        return new ComplianceReportDto
+        {
+            IsCompliant = result.IsCompliant,
+            ErrorCount = errors,
+            WarningCount = warnings,
+            Violations = violations
+        };
+    }
+
+    private static List<AcroFormFieldDto> MapFormFieldsWithPageIndex(PdfDocument doc, List<AcroFormFieldInfo> fields)
+    {
+        var result = new List<AcroFormFieldDto>(fields.Count);
+        if (fields.Count == 0) return result;
+
+        var pageRefs = doc.GetPageRefs();
+        var pageObjToIndex = new Dictionary<int, int>(pageRefs.Count);
+        var annotObjToPageIndex = new Dictionary<int, int>();
+
+        for (int i = 0; i < pageRefs.Count; i++)
+        {
+            int pageObjNum = pageRefs[i].ObjectNumber;
+            pageObjToIndex[pageObjNum] = i;
+            if (doc.Resolve(pageRefs[i]) is PdfDictionary pageDict &&
+                doc.Resolve(pageDict["Annots"]) is PdfArray annots)
+            {
+                foreach (var item in annots.Items)
+                {
+                    if (item is PdfIndirectRef annotRef && !annotObjToPageIndex.ContainsKey(annotRef.ObjectNumber))
+                        annotObjToPageIndex[annotRef.ObjectNumber] = i;
+                }
+            }
+        }
+
+        foreach (var f in fields)
+        {
+            int pageIndex = 0;
+            if (f.ObjectNumber > 0)
+            {
+                if (annotObjToPageIndex.TryGetValue(f.ObjectNumber, out int fromAnnot))
+                {
+                    pageIndex = fromAnnot;
+                }
+                else if (doc.Resolve(new PdfIndirectRef(f.ObjectNumber, 0)) is PdfDictionary fieldDict &&
+                         fieldDict["P"] is PdfIndirectRef pRef &&
+                         pageObjToIndex.TryGetValue(pRef.ObjectNumber, out int fromP))
+                {
+                    pageIndex = fromP;
+                }
+            }
+
+            result.Add(new AcroFormFieldDto
+            {
+                Name = f.Name,
+                FieldType = f.FieldType,
+                Value = f.Value,
+                Rect = f.Rect,
+                ObjectNumber = f.ObjectNumber,
+                PageIndex = pageIndex
+            });
+        }
+
+        return result;
     }
 
     private static string SummarizeObject(PdfObject obj) => obj switch

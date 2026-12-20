@@ -107,6 +107,36 @@ export class PdfXBridge {
     return this._callJs("extractAndRotate", { pdfBytes, indices, rotateDegrees, incremental });
   }
 
+  async organizePages(pdfBytes, pages) {
+    const normalized = (pages || []).map((p) => ({
+      pageIndex: p.pageIndex,
+      rotateDegrees: p.rotateDegrees ?? 0,
+    }));
+    if (this.mode === "netwasm")
+      return this._timed(() => this.netwasmWorker.OrganizePages(pdfBytes, JSON.stringify({ pages: normalized })));
+    return this._callJs("organizePages", { pdfBytes, pages: normalized });
+  }
+
+  async validateCompliance(pdfBytes) {
+    if (this.mode === "netwasm")
+      return this._timed(async () => JSON.parse(await this.netwasmWorker.ValidateCompliance(pdfBytes)));
+    return this._callJs("validateCompliance", { pdfBytes });
+  }
+
+  async applyPdfA2b(pdfBytes, options = {}) {
+    if (this.mode === "netwasm") {
+      return this._timed(async () => {
+        const raw = JSON.parse(await this.netwasmWorker.ApplyPdfA2b(pdfBytes, JSON.stringify(options || {})));
+        return {
+          validation: raw.validation,
+          byteLength: raw.byteLength,
+          pdfBytes: base64ToBytes(raw.pdfBase64),
+        };
+      });
+    }
+    return this._callJs("applyPdfA2b", { pdfBytes, options: options || {} });
+  }
+
   async stampDetailed(pdfBytes, options) {
     if (this.mode === "netwasm") {
       return this._timed(async () => {

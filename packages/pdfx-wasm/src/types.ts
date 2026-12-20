@@ -56,6 +56,7 @@ export interface AcroFormField {
   value: string;
   rect: [number, number, number, number];
   objectNumber: number;
+  pageIndex?: number;
 }
 
 export interface InspectPdfResult {
@@ -307,4 +308,39 @@ export interface SignPrepareResult {
   contentsHexOffset: number;
   contentsHexLength: number;
   preparedPdfBytes: Uint8Array;
+}
+
+export interface ComplianceViolation {
+  ruleId: string;
+  message: string;
+  severity: "Error" | "Warning";
+  objectNumber?: number | null;
+}
+
+export interface ComplianceReport {
+  isCompliant: boolean;
+  errorCount: number;
+  warningCount: number;
+  violations: ComplianceViolation[];
+}
+
+export interface ValidateComplianceResult {
+  pdfA2b: ComplianceReport;
+  pdfUa1: ComplianceReport;
+}
+
+export interface ApplyPdfA2bOptions {
+  title?: string;
+  author?: string;
+}
+
+export interface ApplyPdfA2bResult {
+  validation: ComplianceReport;
+  byteLength: number;
+  pdfBytes: Uint8Array;
+}
+
+export interface OrganizePageItem {
+  pageIndex: number;
+  rotateDegrees?: number;
 }
