@@ -168,7 +168,43 @@ function updatePreviewStats() {
   }
   const pagePart = currentPageCount > 0 ? ` · Page ${currentPageIndex + 1}/${currentPageCount}` : "";
   const modePart = currentRendererMode === "iframe" ? " · Browser fallback" : "";
-  $("previewStats").textContent = `${activeFileName} (${formatBytes(activePdfBytes.length)})${pagePart}${modePart}`;
+  const sizePart = formatBytes(activePdfBytes.length);
+  $("activeFileMeta").textContent = `${sizePart}${pagePart}`;
+  $("previewStats").textContent = `${activeFileName} (${sizePart})${pagePart}${modePart}`;
+}
+
+// Theme management (defaults to light; explicit toggle persisted in localStorage)
+function getActiveTheme() {
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+function applyTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem("pdfx-theme", next);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  const btn = $("btnToggleTheme");
+  if (btn) {
+    const label = next === "dark" ? "Switch to light mode" : "Switch to dark mode";
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+  }
+}
+
+// Collapsible tool inspector panel (allows full-width PDF reading/viewing)
+let inspectorCollapsed = false;
+function setInspectorCollapsed(collapsed) {
+  inspectorCollapsed = Boolean(collapsed);
+  const grid = $("mainGrid");
+  const btn = $("btnToggleInspector");
+  grid?.classList.toggle("inspector-collapsed", inspectorCollapsed);
+  if (btn) {
+    btn.setAttribute("aria-pressed", String(!inspectorCollapsed));
+    btn.title = inspectorCollapsed ? "Show tool inspector panel" : "Hide tool inspector panel (full-width viewer)";
+  }
 }
 
 function handleViewerPageChange(arg1, arg2) {
@@ -430,6 +466,9 @@ function parsePageRanges(str, maxPages) {
 
 function switchTab(tabId) {
   activeTab = tabId;
+  if (inspectorCollapsed) {
+    setInspectorCollapsed(false);
+  }
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
 
@@ -1205,6 +1244,15 @@ $("btnRedo").addEventListener("click", async () => {
   await renderActivePdf(snap.bytes, snap.fileName, { preservePosition: true });
 });
 
+// Theme toggle & Inspector collapse
+applyTheme(getActiveTheme());
+$("btnToggleTheme")?.addEventListener("click", () => {
+  applyTheme(getActiveTheme() === "dark" ? "light" : "dark");
+});
+$("btnToggleInspector")?.addEventListener("click", () => {
+  setInspectorCollapsed(!inspectorCollapsed);
+});
+
 // Live SDK Code Drawer events
 $("btnToggleCodeDrawer").addEventListener("click", () => setCodeDrawerOpen(!codeDrawerOpen));
 $("btnInlineCodeTrigger").addEventListener("click", () => setCodeDrawerOpen(true));
@@ -1245,8 +1293,33 @@ $("btnCopyCode").addEventListener("click", async () => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && codeDrawerOpen) {
-    setCodeDrawerOpen(false);
+  const tag = (e.target?.tagName || "").toLowerCase();
+  const isEditing = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
+
+  if (e.key === "Escape") {
+    if (codeDrawerOpen) {
+      setCodeDrawerOpen(false);
+      return;
+    }
+    if (drawBoxMode) {
+      setDrawBoxMode(false, true);
+      return;
+    }
+  }
+
+  if (!isEditing && (e.ctrlKey || e.metaKey) && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "z" && !e.shiftKey) {
+      if (historyIndex > 0) {
+        e.preventDefault();
+        $("btnUndo").click();
+      }
+    } else if ((key === "z" && e.shiftKey) || key === "y") {
+      if (historyIndex < historyStack.length - 1) {
+        e.preventDefault();
+        $("btnRedo").click();
+      }
+    }
   }
 });
 
